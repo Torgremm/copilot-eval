@@ -2,6 +2,10 @@ using System.Text.Json;
 
 internal sealed class CopilotTelemetry
 {
+    private const string ToolStarted = "tool.execution_start";
+    private const string ToolCompleted = "tool.execution_complete";
+    private const string AssistantMessage = "assistant.message";
+
     private readonly SortedDictionary<string, int> _eventCounts = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ToolCall> _calls = new(StringComparer.Ordinal);
     private int _totalRecords;
@@ -28,11 +32,11 @@ internal sealed class CopilotTelemetry
 
             switch (type)
             {
-                case "tool.execution_start":
-                case "tool.execution_complete":
+                case ToolStarted:
+                case ToolCompleted:
                     RecordToolEvent(type, ReadString(root, "timestamp"), data);
                     break;
-                case "assistant.message":
+                case AssistantMessage:
                     if (ReadString(data, "content") is { Length: > 0 } answer)
                         WorkerAnswer = answer;
                     break;
@@ -53,7 +57,7 @@ internal sealed class CopilotTelemetry
         }
         _calls.TryGetValue(id, out var observed);
         var call = observed ?? new ToolCall(id, null, [], null, null, false, false, null);
-        if (type == "tool.execution_start")
+        if (type == ToolStarted)
         {
             if (call.SawStart) { _duplicateToolEvents++; return; }
             var arguments = Read(data, "arguments");
@@ -114,16 +118,3 @@ internal sealed class CopilotTelemetry
         new(_totalRecords, _malformedLines, _uncorrelatedToolEvents, _duplicateToolEvents,
             new SortedDictionary<string, int>(_eventCounts, StringComparer.Ordinal), _calls.Values.ToArray());
 }
-
-internal sealed record TelemetryReport(
-    int TotalRecords, int MalformedLines, int UncorrelatedToolEvents, int DuplicateToolEvents,
-    IReadOnlyDictionary<string, int> EventCounts, IReadOnlyList<ToolCall> ToolCalls);
-
-internal sealed record ToolCall(
-    string ToolCallId, string? ToolName, string[] Paths, string? StartedAt, string? CompletedAt,
-    bool SawStart, bool SawCompletion, bool? Success);
-
-internal sealed record RunReport(
-    int SchemaVersion, string Workspace, int? WorkerExitCode, string? Error, long ElapsedMs,
-    string? WorkerAnswer, string? TracePath, string? StderrPath, string Acceptance,
-    string Coverage, TelemetryReport Telemetry);

@@ -16,7 +16,12 @@ The report includes elapsed time, the child exit code, the last captured assista
 
 ## Telemetry and the JSON report
 
-`Program.cs` starts the worker and reads Copilot stdout. It writes each line to the raw trace and hands it to `CopilotTelemetry.RecordLine`. That class listens for `tool.execution_start` and `tool.execution_complete` and joins them by `data.toolCallId`. `RunReport` in the same file as the parser defines the object serialized to stdout.
+Follow the data through four files:
+
+1. `Program.cs` validates the command, reads the prompt and writes one JSON report.
+2. `CopilotProcess.cs` starts the worker, records each stdout line to the raw trace, and forwards the line to the parser. Stderr goes to a separate diagnostic file. There is no daemon, SDK subscription, or hook.
+3. `CopilotTelemetry.cs` owns the event names and interpretation. It joins tool starts and completions by `data.toolCallId`.
+4. `EvalReport.cs` defines the JSON contract for the run, telemetry counts, and tool calls.
 
 - `telemetry.toolCalls[]`: one entry per observed call ID, with tool name, known path arguments, any event timestamps, and start and completion flags. `success: null` means the stream did not report a boolean completion outcome.
 - `telemetry.eventCounts`, `malformedLines`, `uncorrelatedToolEvents`, and `duplicateToolEvents`: counts to help interpret the capture.
