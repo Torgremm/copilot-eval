@@ -40,10 +40,7 @@ const int TimeoutSeconds = 300;
 var timer = Stopwatch.StartNew();
 int? workerExitCode = null;
 string? error = null;
-var totalRecords = 0;
-var malformedLines = 0;
-var eventCounts = new SortedDictionary<string, int>(StringComparer.Ordinal);
-var answerParts = new List<string>();
+var telemetry = new CopilotTelemetry();
 using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(TimeoutSeconds));
 using var process = new Process { StartInfo = processInfo };
 async Task CaptureTrace()
@@ -52,25 +49,7 @@ async Task CaptureTrace()
     while (await process.StandardOutput.ReadLineAsync() is { } line)
     {
         await trace.WriteLineAsync(line);
-        try
-        {
-            using var doc = JsonDocument.Parse(line);
-            var root = doc.RootElement;
-            if (root.ValueKind != JsonValueKind.Object ||
-                !root.TryGetProperty("type", out var type) || type.ValueKind != JsonValueKind.String)
-            {
-                malformedLines++;
-                continue;
-            }
-            var name = type.GetString()!;
-            totalRecords++;
-            eventCounts[name] = eventCounts.GetValueOrDefault(name) + 1;
-            if (name == "assistant.message" && root.TryGetProperty("data", out var data)
-                && data.ValueKind == JsonValueKind.Object && data.TryGetProperty("content", out var content)
-                && content.ValueKind == JsonValueKind.String && content.GetString() is { Length: > 0 } message)
-                answerParts.Add(message);
-        }
-        catch (JsonException) { malformedLines++; }
+        telemetry.RecordLine(line);
     }
 }
 async Task CaptureErrors()
@@ -101,15 +80,18 @@ catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or Invalid
 {
     error = ex.Message;
 }
-Console.WriteLine(JsonSerializer.Serialize(new
-{
-    schemaVersion = 1, workspace, workerExitCode, error,
-    elapsedMs = timer.ElapsedMilliseconds, totalRecords, malformedLines, eventCounts,
-    workerAnswer = answerParts.LastOrDefault(),
-    tracePath = File.Exists(tracePath) ? tracePath : null,
-    stderrPath = File.Exists(stderrPath) ? stderrPath : null,
-    acceptance = "not_configured",
-    coverage = "Reports emitted Copilot CLI events only; no filesystem audit or per-agent attribution."
-}, json));
+var report = new RunReport(
+    SchemaVersion: 2,
+    Workspace: workspace,
+    WorkerExitCode: workerExitCode,
+    Error: error,
+    ElapsedMs: timer.ElapsedMilliseconds,
+    WorkerAnswer: telemetry.WorkerAnswer,
+    TracePath: File.Exists(tracePath) ? tracePath : null,
+    StderrPath: File.Exists(stderrPath) ? stderrPath : null,
+    Acceptance: "not_configured",
+    Coverage: "Copilot CLI-emitted events only; no filesystem audit or per-agent attribution.",
+    Telemetry: telemetry.Snapshot());
+Console.WriteLine(JsonSerializer.Serialize(report, json));
 return error == null && workerExitCode == 0 ? 0 : 1;
 
