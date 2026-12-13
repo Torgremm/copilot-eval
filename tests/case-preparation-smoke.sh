@@ -13,6 +13,11 @@ git -C "$scratch/repo" add sample.txt
 git -C "$scratch/repo" commit -qm "baseline"
 base=$(git -C "$scratch/repo" rev-parse HEAD)
 
+printf 'middle\n' > "$scratch/repo/middle.txt"
+git -C "$scratch/repo" add middle.txt
+git -C "$scratch/repo" commit -qm "Intermediate maintenance"
+intermediate=$(git -C "$scratch/repo" rev-parse HEAD)
+
 printf 'after\n' > "$scratch/repo/sample.txt"
 git -C "$scratch/repo" add sample.txt
 git -C "$scratch/repo" commit -m "Fix greeting" -m "Requirements: preserve the existing file format."
@@ -42,16 +47,18 @@ static void Check(bool condition, string message)
 
 var repo = args[0];
 var baseSha = args[1];
-var referenceSha = args[2];
+var intermediateSha = args[2];
+var referenceSha = args[3];
 var resolver = new GitCaseResolver(repo);
 var resolved = await resolver.ResolveAsync(referenceSha);
-Check(resolved.BaseCommit == baseSha, "default base must be the exact first parent");
+Check(resolved.BaseCommit == intermediateSha, "default base must be the exact first parent");
 Check(resolved.ReferenceCommit == referenceSha, "reference SHA must be resolved to full commit ID");
 Check(resolved.Subject == "Fix greeting", "subject must be extracted separately");
 Check(resolved.Body.Contains("Requirements: preserve", StringComparison.Ordinal), "body must be extracted");
 
 var explicitBase = await resolver.ResolveAsync(referenceSha, baseSha);
-Check(explicitBase.BaseCommit == baseSha, "explicit base must be honored");
+Check(explicitBase.BaseCommit == baseSha && explicitBase.BaseCommit != resolved.BaseCommit,
+    "explicit non-default base must be honored");
 
 var frozen = CaseDescriptor.Freeze(
     resolved,
@@ -95,4 +102,4 @@ Check(rootFailure, "root commits must require an explicit base");
 Console.WriteLine("case-preparation smoke tests passed");
 CS
 
-dotnet run --project "$scratch/check/CasePreparation.Smoke.csproj" -- "$scratch/repo" "$base" "$reference"
+dotnet run --project "$scratch/check/CasePreparation.Smoke.csproj" -- "$scratch/repo" "$base" "$intermediate" "$reference"
