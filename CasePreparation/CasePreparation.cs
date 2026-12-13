@@ -245,6 +245,15 @@ public sealed class GitCaseResolver
             CreateNoWindow = true
         };
         foreach (var arg in args) start.ArgumentList.Add(arg);
+        start.Environment["PWD"] = repositoryPath;
+        start.Environment.Remove("OLDPWD");
+        foreach (var key in new[]
+        {
+            "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_INDEX_FILE", "GIT_NAMESPACE",
+            "GIT_PREFIX", "GIT_CEILING_DIRECTORIES"
+        })
+            start.Environment.Remove(key);
 
         using var process = Process.Start(start)
             ?? throw new InvalidOperationException("Could not start git.");
