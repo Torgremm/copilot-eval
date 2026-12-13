@@ -185,11 +185,12 @@ internal static class ReplayCommand
     {
         options = new Options();
         error = "Usage: eval replay <commit> [--base <sha>] [--repo <path>] [--prompt-file <path>] [--check-file <json>] [--backend codex|copilot] [--runs 1..5] [--report-dir <path>] [--accept-prompt]";
+        var usage = error;
         if (args.Length < 2 || args[0] != "replay") return false;
         options.Reference = args[1];
         for (var i = 2; i < args.Length; i++)
         {
-            string Value() => ++i < args.Length ? args[i] : throw new ArgumentException(error);
+            string Value() => ++i < args.Length ? args[i] : throw new ArgumentException(usage);
             switch (args[i])
             {
                 case "--base": options.Base = Value(); break;
