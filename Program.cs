@@ -12,7 +12,7 @@ if (args.Length > 0 && args[0] == "replay")
     {
         return await ReplayCommand.RunAsync(args);
     }
-    catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception or System.Text.Json.JsonException)
+    catch (Exception ex)
     {
         Console.Error.WriteLine(ex.Message);
         return 1;
