@@ -9,8 +9,9 @@ mkdir -p "$repo" "$scratch/bin"
 git -C "$repo" init -q
 git -C "$repo" config user.name "Replay fixture"
 git -C "$repo" config user.email "replay-fixture@example.invalid"
+printf '*.ignored\n' > "$repo/.gitignore"
 printf 'before\n' > "$repo/sample.txt"
-git -C "$repo" add sample.txt
+git -C "$repo" add .gitignore sample.txt
 git -C "$repo" commit -qm "baseline"
 base=$(git -C "$repo" rev-parse HEAD)
 printf 'middle\n' > "$repo/middle.txt"
@@ -49,24 +50,32 @@ set -euo pipefail
 [[ $# == 4 && $1 == -p && $3 == --output-format && $4 == json ]]
 [[ $(git rev-list --count --all) == 1 ]]
 [[ -z $(git remote -v) ]]
+[[ "${PWD:-}" == "$(pwd)" ]]
+[[ -z "${GIT_DIR:-}" && -z "${GIT_WORK_TREE:-}" ]]
 printf 'after\n' > sample.txt
+if [[ ${SCOPE_IGNORED:-0} == 1 ]]; then
+  printf 'generated junk\n' > scope.ignored
+fi
 printf '%s\n' '{"type":"tool.execution_start","timestamp":"2026-12-13T00:00:00Z","data":{"toolCallId":"fixture-edit","toolName":"edit","arguments":{"path":"sample.txt"}}}'
 printf '%s\n' '{"type":"tool.execution_complete","timestamp":"2026-12-13T00:00:02Z","data":{"toolCallId":"fixture-edit","success":true}}'
 printf '%s\n' '{"type":"assistant.message","data":{"content":"Updated sample.txt and verified it."}}'
+exit "${FAKE_EXIT:-0}"
 FAKE
 chmod +x "$scratch/bin/copilot"
 
 "$sdk" build --nologo >/dev/null
 run_replay() {
   local check="$1" runs="$2" destination="$3"
-  PATH="$scratch/bin:$PATH" "$sdk" bin/Debug/net11.0/eval.dll replay "$reference" \
+  PWD="$repo" GIT_DIR="$repo/.git" PATH="$scratch/bin:$PATH" "$sdk" bin/Debug/net11.0/eval.dll replay "$reference" \
     --repo "$repo" --base "$base" --prompt-file "$scratch/requirements.md" \
     --check-file "$check" --runs "$runs" --report-dir "$destination" --accept-prompt \
     2>"$destination.preview.log"
 }
 mkdir -p "$scratch/qualified" "$scratch/scope-fail" "$scratch/ungraded"
 run_replay "$scratch/check.json" 3 "$scratch/qualified" > "$scratch/qualified/stdout.json"
-run_replay "$scratch/scope-fail.json" 1 "$scratch/scope-fail" > "$scratch/scope-fail/stdout.json"
+SCOPE_IGNORED=1 run_replay "$scratch/scope-fail.json" 1 "$scratch/scope-fail" > "$scratch/scope-fail/stdout.json"
+mkdir -p "$scratch/worker-fail"
+FAKE_EXIT=7 run_replay "$scratch/check.json" 1 "$scratch/worker-fail" > "$scratch/worker-fail/stdout.json"
 PATH="$scratch/bin:$PATH" "$sdk" bin/Debug/net11.0/eval.dll replay "$reference" \
   --repo "$repo" --base "$base" --prompt-file "$scratch/requirements.md" \
   --runs 1 --report-dir "$scratch/ungraded" --accept-prompt \
@@ -97,6 +106,12 @@ assert scope["qualification"] == "qualified"
 assert scope["attempts"][0]["acceptance"]["passed"] is True
 assert scope["attempts"][0]["scopeOutcome"] == "fail"
 assert scope["attempts"][0]["grade"] == "rejected"
+assert "scope.ignored" in scope["attempts"][0]["changedPaths"]
+
+worker_fail = json.loads((root / "worker-fail/stdout.json").read_text())
+assert worker_fail["attempts"][0]["workerExitCode"] == 7
+assert worker_fail["attempts"][0]["acceptance"]["passed"] is True
+assert worker_fail["attempts"][0]["grade"] == "rejected"
 
 ungraded = json.loads((root / "ungraded/stdout.json").read_text())
 assert ungraded["qualification"] == "ungraded"
