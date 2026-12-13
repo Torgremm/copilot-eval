@@ -1,6 +1,6 @@
 using System.Diagnostics;
 
-internal static class CopilotProcess
+internal static class WorkerProcess
 {
     public const string WorkerFlag = "COPILOT_EVAL_WORKER";
     private static readonly TimeSpan RunTimeout = TimeSpan.FromMinutes(5);
@@ -8,12 +8,13 @@ internal static class CopilotProcess
         "\n\nBefore finishing, verify the result. State what you checked and what remains uncertain.";
 
     public static async Task<ProcessCapture> RunAsync(
-        string workspace, string prompt, Action<string> onStdoutLine)
+        string backend, string workspace, string prompt, Action<string> onStdoutLine,
+        bool isolateGitContext = false)
     {
         var output = Directory.CreateTempSubdirectory("copilot-eval-");
         var tracePath = Path.Combine(output.FullName, "events.jsonl");
         var stderrPath = Path.Combine(output.FullName, "worker.stderr");
-        using var process = new Process { StartInfo = BuildStartInfo(workspace, prompt) };
+        using var process = new Process();
 
         var timer = Stopwatch.StartNew();
         using var timeout = new CancellationTokenSource(RunTimeout);
@@ -21,8 +22,9 @@ internal static class CopilotProcess
         string? error = null;
         try
         {
+            process.StartInfo = BuildStartInfo(backend, workspace, prompt, isolateGitContext);
             if (!process.Start())
-                throw new InvalidOperationException("Could not start Copilot CLI.");
+                throw new InvalidOperationException("Could not start the worker CLI.");
 
             // Stdout is our only structured telemetry source; stderr is diagnostics only.
             var stdout = CaptureStdoutAsync(process.StandardOutput, tracePath, onStdoutLine);
@@ -33,7 +35,7 @@ internal static class CopilotProcess
             }
             catch (OperationCanceledException)
             {
-                error = "Copilot exceeded the five-minute run timeout.";
+                error = $"{backend} exceeded the five-minute run timeout.";
                 await StopAsync(process);
             }
 
@@ -50,9 +52,16 @@ internal static class CopilotProcess
             File.Exists(stderrPath) ? stderrPath : null);
     }
 
-    private static ProcessStartInfo BuildStartInfo(string workspace, string prompt)
+    private static ProcessStartInfo BuildStartInfo(string backend, string workspace, string prompt, bool isolateGitContext)
     {
-        var info = new ProcessStartInfo(OperatingSystem.IsWindows() ? "copilot.exe" : "copilot")
+        // Optional native launcher for installations that only add a shell shim to PATH.
+        var executable = Environment.GetEnvironmentVariable($"EVAL_{backend.ToUpperInvariant()}_EXECUTABLE");
+        if (string.IsNullOrWhiteSpace(executable))
+            executable = OperatingSystem.IsWindows() ? backend + ".exe" : backend;
+        else if (!Path.IsPathFullyQualified(executable) ||
+                 (OperatingSystem.IsWindows() && !Path.GetExtension(executable).Equals(".exe", StringComparison.OrdinalIgnoreCase)))
+            throw new InvalidOperationException($"EVAL_{backend.ToUpperInvariant()}_EXECUTABLE must be an absolute path to a native executable.");
+        var info = new ProcessStartInfo(executable)
         {
             WorkingDirectory = workspace,
             UseShellExecute = false,
@@ -60,10 +69,25 @@ internal static class CopilotProcess
             RedirectStandardError = true,
         };
         info.Environment[WorkerFlag] = "1";
-        info.ArgumentList.Add("-p");
-        info.ArgumentList.Add(prompt + VerificationInstruction);
-        info.ArgumentList.Add("--output-format");
-        info.ArgumentList.Add("json");
+        if (isolateGitContext)
+        {
+            // Do not inherit ambient shell/repository pointers from the source checkout.
+            info.Environment["PWD"] = Path.GetFullPath(workspace);
+            info.Environment.Remove("OLDPWD");
+            foreach (var key in new[]
+            {
+                "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_INDEX_FILE", "GIT_NAMESPACE",
+                "GIT_PREFIX", "GIT_CEILING_DIRECTORIES", "GIT_TRACE", "GIT_TRACE_SETUP"
+            })
+                info.Environment.Remove(key);
+        }
+        var arguments = backend == "codex"
+            ? new[] { "-a", "never", "exec", "--json", "--sandbox", "workspace-write",
+                "--skip-git-repo-check", "--", prompt + VerificationInstruction }
+            : new[] { "-p", prompt + VerificationInstruction, "--output-format", "json" };
+        foreach (var argument in arguments)
+            info.ArgumentList.Add(argument);
         return info;
     }
 

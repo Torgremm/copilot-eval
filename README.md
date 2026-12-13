@@ -1,34 +1,68 @@
 # Copilot Eval
 
-A .NET 11 CLI for running and reviewing one GitHub Copilot CLI task. The coordinating Copilot app agent or its subagent calls the wrapper as a terminal command. It does not require an app extension or MCP server.
+A .NET 11 CLI for running and reviewing one GitHub Copilot CLI or OpenAI Codex CLI task. Call the wrapper from a terminal, coordinator, or CI job. It does not require an app extension or MCP server.
 
 ## Run
 
-Build with `dotnet build`. Install and authenticate GitHub Copilot CLI separately. Point the evaluator at a disposable workspace; it does not provision or isolate that workspace.
+Build with `dotnet build` and install and authenticate the selected CLI separately. Point the evaluator at a disposable workspace; it does not provision or isolate that workspace. Copilot remains the default when no backend is specified.
 
 ```powershell
 Get-Content -Raw task.txt | dotnet run --project path/to/eval.csproj -- start path/to/disposable-worktree
+Get-Content -Raw task.txt | dotnet run --project path/to/eval.csproj -- start path/to/disposable-worktree --backend codex
 ```
 
 After building, invoke the generated apphost (`eval.exe` on Windows, `./eval` on Linux) to avoid build output in stdout and to avoid the shell's `eval` builtin. Always close the stdin pipe when sending the prompt. The command blocks until the child exits or times out. It emits one JSON report on stdout for an attempted run, and returns nonzero if it could not run the worker successfully.
 
-The report includes elapsed time, the child exit code, the last captured assistant message when available, and paths to the raw event trace and worker stderr. Trace and stderr files remain local under the system temporary directory and may contain sensitive task content. Do not commit or share them by default.
+On Windows, make the native `copilot.exe` or `codex.exe` available on PATH. If the installation only exposes a shell shim or the binary uses another name, set `EVAL_COPILOT_EXECUTABLE` or `EVAL_CODEX_EXECUTABLE` to the absolute path of the trusted native executable. The wrapper does not run prompts through a shell. Codex starts with its workspace-write sandbox and no approval prompts; the wrapper does not grant blanket permissions to Copilot. Only evaluate trusted material in an environment suitable for the CLI’s local configuration and permissions.
+
+The report adds a `backend` field while retaining the existing version-2 report fields. It includes elapsed time, the child exit code, the last captured assistant message when available, and paths to the raw event trace and worker stderr. Trace and stderr files remain local under the system temporary directory and may contain sensitive task content. Do not commit or share them by default.
+
+## Local replay MVP
+
+Run from a checkout containing the historical commit:
+
+```sh
+dotnet run --project eval.csproj -- replay <reference-commit> \
+  --prompt-file requirements.txt --check-file check.json --runs 3 --backend copilot
+```
+
+The prompt is previewed on stderr before any worker starts; type `yes` to approve it. `--accept-prompt` is available for scripted runs and still prints the preview. If `--prompt-file` is omitted, the commit subject/body are used as a draft; review them carefully for implementation clues before approval. Prompt generation makes no model/API call.
+
+Each trial gets a `git archive` snapshot of the base in a new temporary Git repository containing one synthetic commit. The original `.git`, commit history, remotes and reference revision are not copied into that worker checkout. Trials run sequentially, defaulting to three (allowed: 1–5); each worker run has the existing five-minute timeout. This is a disposable checkout boundary, not an OS sandbox: Copilot runs with the permissions of the invoking account, so only use a trusted backend and a safe local environment.
+
+An optional check JSON is a **local declarative file assertion**, not an arbitrary shell command; its path must be outside the source repository. Example:
+
+```json
+{
+  "id": "greeting-v1",
+  "allowedPaths": ["src/Greeting.cs", "tests"],
+  "assertions": [
+    { "path": "src/Greeting.cs", "kind": "file_contains", "value": "Hello" }
+  ]
+}
+```
+
+Supported assertion kinds: `file_exists`, `file_contains`, and `file_not_contains`. Paths are relative and checked without following symlinks. For a case to be graded, all assertions must fail on the base and pass on the reference, and `allowedPaths` must be specified. With no check, a check that does not distinguish base from reference, or no configured patch-scope allowlist, the run remains diagnostic and ungraded. A passing worker check outside the allowed path is rejected. Worker exit, independent behavior check, patch scope, and elapsed time are reported separately; model tokens/cost are not available from these CLI streams.
+
+The default output folder is local `.copilot-eval/runs/` under the source repository. It contains the frozen case descriptor (including the private reference SHA), a structured report and sanitized coordinator-evidence JSON, plus local raw event traces and stderr. Do not share these artifacts publicly without reviewing them. The CLI passes workers only the approved prompt and base snapshot; it does not pass the case descriptor or check-file path/content. This is not filesystem confidentiality: a same-account worker may be able to read other files allowed to that account. Do not use secrets or holdout material, and do not treat the disposable checkout as a security sandbox. No coordinator/model call is made; the evidence artifact is available for a separately authorized, read-only review.
+
+Run `bash tests/replay-smoke.sh` with the .NET 11 SDK. The fixture uses authored toy commits, a fake Copilot executable, and local checks; it makes no paid/model requests.
 
 ## Telemetry and the JSON report
 
-Follow the data through four files:
+Follow the data through the entry point, worker process, and backend parser:
 
 1. `Program.cs` validates the command, reads the prompt and writes one JSON report.
-2. `CopilotProcess.cs` starts the worker, records each stdout line to the raw trace, and forwards the line to the parser. Stderr goes to a separate diagnostic file. There is no daemon, SDK subscription, or hook.
-3. `CopilotTelemetry.cs` owns the event names and interpretation. It joins tool starts and completions by `data.toolCallId`.
+2. `WorkerProcess.cs` starts the selected worker, records each stdout line to the raw trace, and forwards the line to the parser. Stderr goes to a separate diagnostic file. There is no daemon, SDK subscription, or hook.
+3. `CopilotTelemetry.cs` joins tool starts and completions by `data.toolCallId`. `CodexTelemetry.cs` reads Codex item events and joins observed starts and completions by `item.id`. Both implement `IWorkerTelemetry`.
 4. `EvalReport.cs` defines the JSON contract for the run, telemetry counts, and tool calls.
 
 - `telemetry.toolCalls[]`: one entry per observed call ID, with tool name, known path arguments, any event timestamps, and start and completion flags. `success: null` means the stream did not report a boolean completion outcome.
 - `telemetry.eventCounts`, `malformedLines`, `uncorrelatedToolEvents`, and `duplicateToolEvents`: counts to help interpret the capture.
 - `tracePath` and `stderrPath`: local files for deeper inspection. Commands, full arguments and tool result bodies are not copied into `telemetry.toolCalls`.
 
-Event shapes follow [GitHub's Copilot event reference](https://github.com/github/copilot-sdk/blob/main/docs/features/streaming-events.md#tool-execution-events). The smoke test simulates that stream; it is not proof of event coverage in any installed CLI version. A shell event is not a filesystem trace.
+Event shapes follow [GitHub's Copilot event reference](https://github.com/github/copilot-sdk/blob/main/docs/features/streaming-events.md#tool-execution-events) and [Codex CLI JSONL events](https://developers.openai.com/blog/eval-skills). Codex reports observed command, file-change, MCP and web-search items. Its file-change events can be completion-only, and the report does not infer file reads from command strings or invent timestamps or success values. The backends do not necessarily emit equivalent events; a shell event is not a filesystem trace.
 
 Successful process exit is not a correctness verdict. This starter does not execute acceptance checks, record every filesystem access, or rank subagents. It does not enable blanket Copilot tool permissions. Keep acceptance checks separate from the worker prompt when adding grading.
 
-Run `bash tests/smoke.sh` on a Unix-like runner with the .NET 11 SDK. It uses a fake Copilot executable and sends no request to GitHub.
+Run `bash tests/smoke.sh` on a Unix-like runner with the .NET 11 SDK. It uses fake Copilot and Codex executables and makes no model requests. This does not prove live event coverage for an installed CLI version.
