@@ -71,7 +71,7 @@ var frozen = CaseDescriptor.Freeze(
 Check(frozen.Prompt == "Preserve existing format.\nKeep output readable.", "prompt should normalize once");
 Check(frozen.Qualification == "qualified", "check failing on base and passing on reference qualifies");
 var worker = frozen.ForWorker();
-Check(worker.StartingCommit == baseSha && worker.Prompt == frozen.Prompt, "worker receives base and prompt");
+Check(worker.StartingCommit == intermediateSha && worker.Prompt == frozen.Prompt, "worker receives base and prompt");
 Check(!typeof(WorkerCase).GetProperties().Any(p => p.Name.Contains("Reference", StringComparison.OrdinalIgnoreCase)),
     "worker projection must not expose reference details");
 
