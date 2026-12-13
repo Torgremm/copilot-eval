@@ -46,7 +46,7 @@ internal static class RunTimelineBuilder
             var hasStart = call.SawStart;
             var hasCompletion = call.SawCompletion;
             var elapsed = hasStart && hasCompletion && entry.Started.HasValue &&
-                entry.Completed.HasValue && entry.Completed >= entry.Started
+                entry.Completed.HasValue && entry.Completed.Value >= entry.Started.Value
                     ? (long?)(entry.Completed.Value - entry.Started.Value).TotalMilliseconds
                     : null;
             var observation = (hasStart, hasCompletion) switch
@@ -104,12 +104,12 @@ internal static class RunTimelineBuilder
     private static int CountOverlaps(IReadOnlyList<TimelineSpan> spans)
     {
         var timed = spans.Where(s => s.StartedAt.HasValue && s.CompletedAt.HasValue &&
-            s.CompletedAt >= s.StartedAt).ToArray();
+            s.CompletedAt.Value >= s.StartedAt.Value).ToArray();
         var count = 0;
         for (var i = 0; i < timed.Length; i++)
         for (var j = i + 1; j < timed.Length; j++)
-            if (timed[i].StartedAt < timed[j].CompletedAt &&
-                timed[j].StartedAt < timed[i].CompletedAt)
+            if (timed[i].StartedAt!.Value < timed[j].CompletedAt!.Value &&
+                timed[j].StartedAt!.Value < timed[i].CompletedAt!.Value)
                 count++;
         return count;
     }

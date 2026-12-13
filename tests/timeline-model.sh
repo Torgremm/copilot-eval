@@ -31,7 +31,7 @@ if (timeline.ProcessOutcome != "process_succeeded" || timeline.ProcessElapsedMs 
 if (timeline.TimedSpanCount != 2 || timeline.UntimedSpanCount != 3) throw new Exception("timing coverage");
 if (timeline.OverlapPairCount != 1) throw new Exception("overlap");
 if (timeline.IncompleteSpanCount != 2) throw new Exception("gaps");
-if (timeline.Spans[2].Observation != "start_without_completion" || timeline.Spans[3].Observation != "completion_without_start") throw new Exception("unpaired spans");
+if (timeline.Spans.Single(s => s.Tool == "edit").Observation != "start_without_completion" || timeline.Spans.Single(s => s.Tool == "mcp").Observation != "completion_without_start") throw new Exception("unpaired spans");
 var text = RunTimelineText.Render(timeline);
 if (!text.Contains("not evidence of model thinking time", StringComparison.Ordinal)) throw new Exception("gap caveat");
 if (text.Contains("private.txt", StringComparison.Ordinal)) throw new Exception("private path leaked");
