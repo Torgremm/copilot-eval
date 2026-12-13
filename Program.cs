@@ -1,5 +1,24 @@
 using System.Text.Json;
 
+if (args.Length > 0 && args[0] == "replay")
+{
+    if (Environment.GetEnvironmentVariable(WorkerProcess.WorkerFlag) == "1")
+    {
+        Console.Error.WriteLine("Nested eval runs are disabled.");
+        return 64;
+    }
+
+    try
+    {
+        return await ReplayCommand.RunAsync(args);
+    }
+    catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception or System.Text.Json.JsonException)
+    {
+        Console.Error.WriteLine(ex.Message);
+        return 1;
+    }
+}
+
 var json = new JsonSerializerOptions(JsonSerializerDefaults.Web) { WriteIndented = true };
 if (!TryParse(args, out var backend, out var directory))
 {
