@@ -1,0 +1,343 @@
+using System.Diagnostics;
+using System.IO.Compression;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using Eval.CasePreparation;
+
+internal sealed record ReplayCheckSpec(string Id, IReadOnlyList<ReplayFileAssertion> Assertions);
+internal sealed record ReplayFileAssertion(string Path, string Kind, string? Value = null);
+internal sealed record AssertionResult(string Path, string Kind, bool Passed);
+internal sealed record CheckOutcome(bool Passed, IReadOnlyList<AssertionResult> Assertions);
+internal sealed record ReplayAttempt(
+    int Number, int? WorkerExitCode, string? Error, long ElapsedMs, string? WorkerAnswer,
+    string Grade, CheckOutcome? Acceptance, TelemetryReport Telemetry,
+    RunTimeline Timeline, string? TracePath, string? StderrPath);
+internal sealed record ReplayReport(
+    int SchemaVersion, string CaseId, string Backend, int RequestedRuns,
+    string PromptSha256, string Qualification, CheckOutcome? BaseCheck,
+    CheckOutcome? ReferenceCheck, IReadOnlyList<ReplayAttempt> Attempts,
+    string CaseDescriptorPath, string CoordinatorEvidencePath, DateTimeOffset StartedAtUtc,
+    DateTimeOffset FinishedAtUtc);
+
+/// <summary>
+/// Local, sequential replay orchestration. It snapshots only the requested base with
+/// git archive, creates a new synthetic one-commit repository for each worker, and
+/// never places the original repository's .git directory or reference commit in a
+/// worker checkout. Acceptance checks are declarative file assertions, not commands.
+/// </summary>
+internal static class ReplayCommand
+{
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
+    {
+        WriteIndented = true,
+        PropertyNameCaseInsensitive = true
+    };
+
+    public static async Task<int> RunAsync(string[] args)
+    {
+        if (!TryParse(args, out var options, out var error))
+        {
+            Console.Error.WriteLine(error);
+            return 64;
+        }
+
+        var started = DateTimeOffset.UtcNow;
+        var repo = Path.GetFullPath(options.Repository ?? ".");
+        var resolved = await new GitCaseResolver(repo).ResolveAsync(options.Reference, options.Base);
+        string prompt;
+        string origin;
+        if (options.PromptFile is not null)
+        {
+            var promptPath = Path.GetFullPath(options.PromptFile);
+            prompt = await File.ReadAllTextAsync(promptPath);
+            origin = "requirements-file";
+        }
+        else
+        {
+            prompt = string.Join("\n\n", new[] { resolved.Subject, resolved.Body }
+                .Where(part => !string.IsNullOrWhiteSpace(part))).Trim();
+            origin = "commit-message-draft";
+        }
+
+        if (string.IsNullOrWhiteSpace(prompt))
+            throw new InvalidOperationException("No requirements prompt is available. Supply --prompt-file or a commit message.");
+
+        Console.Error.WriteLine("Frozen worker prompt preview (review for requirements-only wording and solution leakage):");
+        Console.Error.WriteLine("-----");
+        Console.Error.WriteLine(prompt);
+        Console.Error.WriteLine("-----");
+        if (!options.AcceptPrompt)
+        {
+            Console.Error.Write("Run this exact prompt? Type 'yes' to continue: ");
+            var approval = await Console.In.ReadLineAsync();
+            if (!string.Equals(approval, "yes", StringComparison.Ordinal))
+                throw new InvalidOperationException("Prompt was not approved; no worker was started.");
+        }
+
+        ReplayCheckSpec? check = null;
+        if (options.CheckFile is not null)
+        {
+            var checkPath = Path.GetFullPath(options.CheckFile);
+            EnsureOutsideRepository(repo, checkPath, "Acceptance check file");
+            check = JsonSerializer.Deserialize<ReplayCheckSpec>(await File.ReadAllTextAsync(checkPath), Json)
+                ?? throw new InvalidDataException("Acceptance check file is empty.");
+            ValidateCheck(check);
+        }
+
+        var workRoot = Path.Combine(Path.GetTempPath(), "copilot-eval-replay-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(workRoot);
+        var reportRoot = Path.GetFullPath(options.ReportDirectory ??
+            Path.Combine(repo, ".copilot-eval", "runs", DateTimeOffset.UtcNow.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N")[..8]));
+        Directory.CreateDirectory(reportRoot);
+
+        try
+        {
+            CheckOutcome? baseline = null;
+            CheckOutcome? reference = null;
+            if (check is not null)
+            {
+                var baseWorkspace = Path.Combine(workRoot, "qualification-base");
+                var referenceWorkspace = Path.Combine(workRoot, "qualification-reference");
+                await CreateSnapshotAsync(repo, resolved.BaseCommit, baseWorkspace, makeGitRepository: false);
+                await CreateSnapshotAsync(repo, resolved.ReferenceCommit, referenceWorkspace, makeGitRepository: false);
+                baseline = Evaluate(check, baseWorkspace);
+                reference = Evaluate(check, referenceWorkspace);
+            }
+
+            var caseDescriptor = CaseDescriptor.Freeze(
+                resolved,
+                prompt,
+                origin,
+                check?.Id ?? "",
+                baseline?.Passed,
+                reference?.Passed,
+                started);
+            await caseDescriptor.SaveNewAsync(Path.Combine(reportRoot, "case.json"));
+            var qualification = caseDescriptor.Qualification;
+            var attempts = new List<ReplayAttempt>(options.Runs);
+
+            for (var number = 1; number <= options.Runs; number++)
+            {
+                var workspace = Path.Combine(workRoot, $"worker-{number:D2}");
+                await CreateSnapshotAsync(repo, resolved.BaseCommit, workspace, makeGitRepository: true);
+                IWorkerTelemetry telemetry = options.Backend == "codex"
+                    ? new CodexTelemetry()
+                    : new CopilotTelemetry();
+                var capture = await WorkerProcess.RunAsync(options.Backend, workspace, prompt, telemetry.RecordLine);
+                var observation = telemetry.Snapshot();
+                CheckOutcome? acceptance = null;
+                var grade = "ungraded";
+                if (check is not null && qualification == "qualified")
+                {
+                    acceptance = Evaluate(check, workspace);
+                    grade = acceptance.Passed ? "accepted" : "rejected";
+                }
+
+                var attemptDirectory = Path.Combine(reportRoot, $"run-{number:D2}");
+                Directory.CreateDirectory(attemptDirectory);
+                var tracePath = CopyArtifact(capture.TracePath, attemptDirectory, "events.jsonl");
+                var stderrPath = CopyArtifact(capture.StderrPath, attemptDirectory, "worker.stderr");
+                var timeline = RunTimelineBuilder.Build(observation, capture.ExitCode, capture.ElapsedMs);
+                attempts.Add(new ReplayAttempt(
+                    number, capture.ExitCode, capture.Error ?? (telemetry.TurnFailed ? "Worker reported a failed turn." : null),
+                    capture.ElapsedMs, telemetry.WorkerAnswer, grade, acceptance, observation,
+                    timeline, tracePath, stderrPath));
+                Directory.Delete(workspace, recursive: true);
+            }
+
+            var report = new ReplayReport(
+                1, caseDescriptor.CaseId, options.Backend, options.Runs,
+                caseDescriptor.PromptSha256, qualification, baseline, reference,
+                attempts, Path.Combine(reportRoot, "case.json"),
+                Path.Combine(reportRoot, "report.json"), started, DateTimeOffset.UtcNow);
+            var serialized = JsonSerializer.Serialize(report, Json);
+            await File.WriteAllTextAsync(Path.Combine(reportRoot, "report.json"), serialized);
+            Console.WriteLine(serialized);
+            return 0;
+        }
+        finally
+        {
+            if (Directory.Exists(workRoot))
+                Directory.Delete(workRoot, recursive: true);
+        }
+    }
+
+    private static bool TryParse(string[] args, out Options options, out string error)
+    {
+        options = new Options();
+        error = "Usage: eval replay <commit> [--base <sha>] [--repo <path>] [--prompt-file <path>] [--check-file <json>] [--backend codex|copilot] [--runs 1..5] [--report-dir <path>] [--accept-prompt]";
+        if (args.Length < 2 || args[0] != "replay") return false;
+        options.Reference = args[1];
+        for (var i = 2; i < args.Length; i++)
+        {
+            string Value() => ++i < args.Length ? args[i] : throw new ArgumentException(error);
+            switch (args[i])
+            {
+                case "--base": options.Base = Value(); break;
+                case "--repo": options.Repository = Value(); break;
+                case "--prompt-file": options.PromptFile = Value(); break;
+                case "--check-file": options.CheckFile = Value(); break;
+                case "--report-dir": options.ReportDirectory = Value(); break;
+                case "--backend":
+                    options.Backend = Value();
+                    if (options.Backend is not ("copilot" or "codex")) return false;
+                    break;
+                case "--runs":
+                    if (!int.TryParse(Value(), out var runs) || runs is < 1 or > 5) return false;
+                    options.Runs = runs;
+                    break;
+                case "--accept-prompt": options.AcceptPrompt = true; break;
+                default: return false;
+            }
+        }
+        return true;
+    }
+
+    private static void ValidateCheck(ReplayCheckSpec check)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(check.Id);
+        if (check.Assertions.Count == 0) throw new InvalidDataException("Acceptance check must contain at least one assertion.");
+        foreach (var assertion in check.Assertions)
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(assertion.Path);
+            if (assertion.Kind is not ("file_exists" or "file_contains" or "file_not_contains"))
+                throw new InvalidDataException($"Unsupported check kind: {assertion.Kind}");
+            if (assertion.Kind != "file_exists" && assertion.Value is null)
+                throw new InvalidDataException($"Check {assertion.Kind} requires a value.");
+            EnsureRelativePath(assertion.Path);
+        }
+    }
+
+    private static CheckOutcome Evaluate(ReplayCheckSpec check, string workspace)
+    {
+        var results = new List<AssertionResult>();
+        foreach (var assertion in check.Assertions)
+        {
+            var path = SafePath(workspace, assertion.Path);
+            var exists = File.Exists(path);
+            var passed = assertion.Kind switch
+            {
+                "file_exists" => exists,
+                "file_contains" => exists && File.ReadAllText(path).Contains(assertion.Value!, StringComparison.Ordinal),
+                "file_not_contains" => !exists || !File.ReadAllText(path).Contains(assertion.Value!, StringComparison.Ordinal),
+                _ => false
+            };
+            results.Add(new AssertionResult(assertion.Path, assertion.Kind, passed));
+        }
+        return new CheckOutcome(results.All(result => result.Passed), results);
+    }
+
+    private static async Task CreateSnapshotAsync(string repo, string sha, string destination, bool makeGitRepository)
+    {
+        Directory.CreateDirectory(destination);
+        var archive = Path.Combine(Path.GetDirectoryName(destination)!, Guid.NewGuid().ToString("N") + ".zip");
+        try
+        {
+            await RunProcessAsync("git", repo, ["archive", "--format=zip", "--output", archive, sha]);
+            using var zip = ZipFile.OpenRead(archive);
+            foreach (var entry in zip.Entries)
+            {
+                var target = Path.GetFullPath(Path.Combine(destination, entry.FullName));
+                var root = Path.GetFullPath(destination) + Path.DirectorySeparatorChar;
+                if (!target.StartsWith(root, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+                    throw new InvalidDataException("Git archive contains a path outside the snapshot.");
+                if (entry.FullName.EndsWith("/", StringComparison.Ordinal))
+                {
+                    Directory.CreateDirectory(target);
+                    continue;
+                }
+                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                await using var source = entry.Open();
+                await using var output = File.Create(target);
+                await source.CopyToAsync(output);
+            }
+
+            if (makeGitRepository)
+            {
+                await RunProcessAsync("git", destination, ["init", "--quiet"]);
+                await RunProcessAsync("git", destination, ["add", "--force", "--all"]);
+                await RunProcessAsync("git", destination,
+                    ["-c", "user.name=Local Evaluator", "-c", "user.email=evaluator@local.invalid",
+                     "commit", "--quiet", "--allow-empty", "-m", "Evaluation base snapshot"]);
+            }
+        }
+        finally
+        {
+            if (File.Exists(archive)) File.Delete(archive);
+        }
+    }
+
+    private static async Task RunProcessAsync(string executable, string workingDirectory, IReadOnlyList<string> arguments)
+    {
+        var start = new ProcessStartInfo(executable)
+        {
+            WorkingDirectory = workingDirectory,
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
+        };
+        foreach (var argument in arguments) start.ArgumentList.Add(argument);
+        using var process = Process.Start(start) ?? throw new InvalidOperationException($"Could not start {executable}.");
+        var stdout = await process.StandardOutput.ReadToEndAsync();
+        var stderr = await process.StandardError.ReadToEndAsync();
+        await process.WaitForExitAsync();
+        if (process.ExitCode != 0)
+            throw new InvalidOperationException($"{executable} failed (exit {process.ExitCode}): {stderr.Trim()}");
+    }
+
+    private static string? CopyArtifact(string? source, string destination, string name)
+    {
+        if (source is null || !File.Exists(source)) return null;
+        var target = Path.Combine(destination, name);
+        File.Copy(source, target, overwrite: true);
+        return target;
+    }
+
+    private static void EnsureOutsideRepository(string repo, string path, string label)
+    {
+        var relative = Path.GetRelativePath(repo, path);
+        if (!Path.IsPathRooted(relative) && relative != ".." &&
+            !relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+            throw new InvalidOperationException($"{label} must be outside the source repository so the worker cannot read it.");
+    }
+
+    private static string SafePath(string root, string relative)
+    {
+        EnsureRelativePath(relative);
+        var fullRoot = Path.GetFullPath(root) + Path.DirectorySeparatorChar;
+        var target = Path.GetFullPath(Path.Combine(root, relative.Replace('/', Path.DirectorySeparatorChar)));
+        if (!target.StartsWith(fullRoot, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+            throw new InvalidDataException("Check path escapes the workspace.");
+
+        var current = Path.GetFullPath(root);
+        foreach (var segment in relative.Split(['/', '\\'], StringSplitOptions.RemoveEmptyEntries))
+        {
+            current = Path.Combine(current, segment);
+            if (File.Exists(current) || Directory.Exists(current))
+                if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
+                    throw new InvalidDataException("Checks do not follow symbolic links or reparse points.");
+        }
+        return target;
+    }
+
+    private static void EnsureRelativePath(string relative)
+    {
+        if (Path.IsPathRooted(relative) || relative.Split(['/', '\\'], StringSplitOptions.RemoveEmptyEntries)
+                .Any(segment => segment is "." or ".."))
+            throw new InvalidDataException("Check paths must be normalized relative paths.");
+    }
+
+    private sealed class Options
+    {
+        public string Reference { get; set; } = "";
+        public string? Base { get; set; }
+        public string? Repository { get; set; }
+        public string? PromptFile { get; set; }
+        public string? CheckFile { get; set; }
+        public string? ReportDirectory { get; set; }
+        public string Backend { get; set; } = "copilot";
+        public int Runs { get; set; } = 3;
+        public bool AcceptPrompt { get; set; }
+    }
+}
