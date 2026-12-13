@@ -138,7 +138,8 @@ internal static class ReplayCommand
                     if (check is not null && qualification == "qualified" && scopeOutcome != "not_configured")
                     {
                         acceptance = Evaluate(check, workspace);
-                        grade = acceptance.Passed && scopeOutcome == "pass" ? "accepted" : "rejected";
+                        var workerSucceeded = capture.Error is null && capture.ExitCode == 0 && !telemetry.TurnFailed;
+                        grade = workerSucceeded && acceptance.Passed && scopeOutcome == "pass" ? "accepted" : "rejected";
                     }
                     else if (check is not null && qualification == "qualified")
                     {
@@ -239,9 +240,9 @@ internal static class ReplayCommand
 
     private static async Task<IReadOnlyList<string>> ReadChangedPathsAsync(string workspace, string startingSha)
     {
-        var changed = (await RunProcessOutputAsync("git", workspace, ["diff", "--name-only", startingSha]))
-            .Split(['\\r', '\\n'], StringSplitOptions.RemoveEmptyEntries);
-        var untracked = (await RunProcessOutputAsync("git", workspace, ["ls-files", "--others", "--exclude-standard"]))
+        var changed = (await RunProcessOutputAsync("git", workspace, ["diff", "--name-only", "-z", startingSha]))
+            .Split('\0', StringSplitOptions.RemoveEmptyEntries);
+        var untracked = (await RunProcessOutputAsync("git", workspace, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"]))
             .Split(['\\r', '\\n'], StringSplitOptions.RemoveEmptyEntries);
         return changed.Concat(untracked).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
     }
@@ -384,7 +385,7 @@ internal static class ReplayCommand
 
     private static void EnsureRelativePath(string relative)
     {
-        if (Path.IsPathRooted(relative) || relative.Split(['/', '\\'], StringSplitOptions.RemoveEmptyEntries)
+        if (relative.Contains('\0') || Path.IsPathRooted(relative) || relative.Split(['/', '\\'], StringSplitOptions.RemoveEmptyEntries)
                 .Any(segment => segment is "." or ".."))
             throw new InvalidDataException("Check paths must be normalized relative paths.");
     }
