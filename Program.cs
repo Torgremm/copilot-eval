@@ -1,12 +1,12 @@
 using System.Text.Json;
 
 var json = new JsonSerializerOptions(JsonSerializerDefaults.Web) { WriteIndented = true };
-if (args.Length == 0 || args[0] != "start" || args.Length > 2)
+if (!TryParse(args, out var backend, out var directory))
 {
-    Console.Error.WriteLine("Usage: eval start [workspace]; pass the worker prompt on stdin.");
+    Console.Error.WriteLine("Usage: eval start [workspace] [--backend copilot|codex]; pass the worker prompt on stdin.");
     return 64;
 }
-if (Environment.GetEnvironmentVariable(CopilotProcess.WorkerFlag) == "1")
+if (Environment.GetEnvironmentVariable(WorkerProcess.WorkerFlag) == "1")
 {
     Console.Error.WriteLine("Nested eval runs are disabled.");
     return 64;
@@ -17,21 +17,43 @@ if (prompt.Length == 0)
     Console.Error.WriteLine("No prompt received on stdin.");
     return 64;
 }
-var workspace = Path.GetFullPath(args.Length == 2 ? args[1] : ".");
-var telemetry = new CopilotTelemetry();
-var capture = await CopilotProcess.RunAsync(workspace, prompt, telemetry.RecordLine);
+var workspace = Path.GetFullPath(directory ?? ".");
+IWorkerTelemetry telemetry = backend == "codex" ? new CodexTelemetry() : new CopilotTelemetry();
+var capture = await WorkerProcess.RunAsync(backend, workspace, prompt, telemetry.RecordLine);
 var report = new RunReport(
     SchemaVersion: 2,
     Workspace: workspace,
     WorkerExitCode: capture.ExitCode,
-    Error: capture.Error,
+    Error: capture.Error ?? (telemetry.TurnFailed ? "The worker reported a failed turn; see the local trace." : null),
     ElapsedMs: capture.ElapsedMs,
     WorkerAnswer: telemetry.WorkerAnswer,
     TracePath: capture.TracePath,
     StderrPath: capture.StderrPath,
     Acceptance: "not_configured",
-    Coverage: "Copilot CLI-emitted events only; no filesystem audit or per-agent attribution.",
-    Telemetry: telemetry.Snapshot());
+    Coverage: telemetry.Coverage,
+    Telemetry: telemetry.Snapshot(),
+    Backend: backend);
 Console.WriteLine(JsonSerializer.Serialize(report, json));
-return capture.Error == null && capture.ExitCode == 0 ? 0 : 1;
+return report.Error == null && capture.ExitCode == 0 ? 0 : 1;
 
+static bool TryParse(string[] args, out string backend, out string? directory)
+{
+    backend = "copilot";
+    directory = null;
+    if (args.Length == 0 || args[0] != "start") return false;
+    var selected = false;
+    for (var i = 1; i < args.Length; i++)
+    {
+        if (args[i] == "--backend")
+        {
+            if (selected || ++i == args.Length || args[i] is not ("copilot" or "codex")) return false;
+            backend = args[i];
+            selected = true;
+        }
+        else if (directory is null && !args[i].StartsWith('-'))
+            directory = args[i];
+        else
+            return false;
+    }
+    return true;
+}

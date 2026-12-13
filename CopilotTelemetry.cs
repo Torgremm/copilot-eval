@@ -1,6 +1,6 @@
 using System.Text.Json;
 
-internal sealed class CopilotTelemetry
+internal sealed class CopilotTelemetry : IWorkerTelemetry
 {
     private const string ToolStarted = "tool.execution_start";
     private const string ToolCompleted = "tool.execution_complete";
@@ -12,6 +12,8 @@ internal sealed class CopilotTelemetry
     private int _malformedLines;
     private int _uncorrelatedToolEvents;
     private int _duplicateToolEvents;
+    public string Coverage => "Copilot CLI-emitted events only; no filesystem audit or per-agent attribution.";
+    public bool TurnFailed => false;
     public string? WorkerAnswer { get; private set; }
 
     // Called once for every line of Copilot CLI stdout, after the raw line is saved.

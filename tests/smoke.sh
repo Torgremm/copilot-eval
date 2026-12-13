@@ -61,3 +61,98 @@ for result in (good, bad):
     stderr.unlink()
     trace.parent.rmdir()
 PY
+
+cat > "$scratch/codex" <<'FAKE'
+#!/usr/bin/env bash
+set -eu
+[[ $# == 9 && $1 == -a && $2 == never && $3 == exec && $4 == --json ]]
+[[ $5 == --sandbox && $6 == workspace-write && $7 == --skip-git-repo-check && $8 == -- ]] || exit 2
+[[ $PWD == "$EXPECTED_WORKSPACE" && ${COPILOT_EVAL_WORKER:-} == 1 ]]
+[[ $9 == '--Inspect the sample "$not-expanded" ;'* ]]
+cat <<'EVENTS'
+{"type":"thread.started","thread_id":"t"}
+{"type":"turn.started"}
+{"type":"item.started","item":{"type":"command_execution","id":"exec-1","command":"keep out of report","status":"in_progress","exit_code":null}}
+{"type":"item.completed","item":{"type":"command_execution","id":"exec-1","command":"keep out of report","aggregated_output":"keep out of report","status":"completed","exit_code":0}}
+{"type":"item.started","item":{"type":"command_execution","id":"partial","status":"in_progress"}}
+{"type":"item.completed","item":{"type":"file_change","id":"change","changes":[{"path":"example.txt","kind":"update"}],"status":"completed"}}
+{"type":"item.completed","item":{"type":"command_execution","id":"failed","status":"failed","exit_code":7}}
+{"type":"item.completed","item":{"type":"mcp_tool_call","id":"mcp","tool":"lookup","arguments":{"path":"keep out of report"},"status":"completed"}}
+{"type":"item.completed","item":{"type":"web_search","id":"search","query":"keep out of report"}}
+{"type":"item.completed","item":{"type":"future_event","id":"ignore"}}
+{"type":"item.completed","item":{"type":"command_execution","status":"completed"}}
+{"type":"item.completed","item":{"type":"command_execution","id":"exec-1","status":"failed","exit_code":55}}
+not a JSON line
+{"type":"item.completed","item":{"type":"agent_message","id":"answer","text":"Codex checked the sample."}}
+EVENTS
+if [[ ${FAKE_TURN_FAILED:-0} == 1 ]]; then
+    printf '%s\n' '{"type":"turn.failed","error":{"message":"keep out of report"}}'
+else
+    printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"cached_input_tokens":0,"output_tokens":3}}'
+fi
+printf 'codex diagnostic\n' >&2
+exit "${FAKE_EXIT:-0}"
+FAKE
+chmod +x "$scratch/codex"
+mkdir "$scratch/workspace with spaces"
+run_codex() {
+  printf '%s\n' '--Inspect the sample "$not-expanded" ;' |
+    EXPECTED_WORKSPACE="$scratch/workspace with spaces" PATH="$scratch:$PATH" \
+    dotnet bin/Debug/net11.0/eval.dll start --backend codex "$scratch/workspace with spaces"
+}
+run_codex > "$scratch/codex-pass.json"
+if FAKE_TURN_FAILED=1 run_codex > "$scratch/codex-turn-fail.json"; then
+  echo 'Expected a failed Codex turn to fail even if the process exits cleanly' >&2
+  exit 1
+fi
+if FAKE_EXIT=7 run_codex > "$scratch/codex-exit-fail.json"; then
+  echo 'Expected a failing Codex process to yield a nonzero exit status' >&2
+  exit 1
+fi
+if EVAL_CODEX_EXECUTABLE="$scratch/missing" run_codex > "$scratch/codex-missing.json"; then
+  echo 'Expected a missing native Codex executable to yield a nonzero exit status' >&2
+  exit 1
+fi
+python3 - "$scratch/pass.json" "$scratch"/codex-{pass,turn-fail,exit-fail,missing}.json <<'PY'
+import json, pathlib, sys
+copilot, good, turn_bad, exit_bad, missing = (json.loads(pathlib.Path(p).read_text()) for p in sys.argv[1:])
+assert copilot["backend"] == "copilot"
+assert all(r["backend"] == "codex" and r["schemaVersion"] == 2 for r in (good, turn_bad, exit_bad, missing))
+assert good["workerExitCode"] == 0 and good["error"] is None
+assert turn_bad["workerExitCode"] == 0 and "failed turn" in turn_bad["error"]
+assert exit_bad["workerExitCode"] == 7
+assert missing["workerExitCode"] is None and missing["error"]
+assert missing["telemetry"]["totalRecords"] == 0 and missing["tracePath"] is None
+assert good["workerAnswer"] == "Codex checked the sample."
+assert good["acceptance"] == "not_configured"
+telemetry = good["telemetry"]
+assert telemetry["totalRecords"] == 14 and telemetry["malformedLines"] == 1
+assert telemetry["uncorrelatedToolEvents"] == telemetry["duplicateToolEvents"] == 1
+calls = {c["toolCallId"]: c for c in telemetry["toolCalls"]}
+assert set(calls) == {"exec-1", "partial", "change", "failed", "mcp", "search"}
+assert calls["exec-1"]["toolName"] == "command_execution"
+assert calls["exec-1"]["sawStart"] and calls["exec-1"]["sawCompletion"] and calls["exec-1"]["success"] is True
+assert calls["exec-1"]["paths"] == [] and calls["exec-1"]["startedAt"] is None
+assert calls["partial"]["sawStart"] and not calls["partial"]["sawCompletion"] and calls["partial"]["success"] is None
+assert calls["change"]["paths"] == ["example.txt"] and not calls["change"]["sawStart"] and calls["change"]["success"] is True
+assert calls["failed"]["success"] is False
+assert calls["mcp"]["toolName"] == "lookup" and calls["mcp"]["paths"] == []
+assert calls["search"]["success"] is None
+for result in (good, turn_bad, exit_bad):
+    trace = pathlib.Path(result["tracePath"])
+    stderr = pathlib.Path(result["stderrPath"])
+    assert "keep out of report" not in json.dumps(result)
+    assert "keep out of report" in trace.read_text()
+    assert len(trace.read_text().splitlines()) == 15
+    assert stderr.read_text() == "codex diagnostic\n"
+    trace.unlink()
+    stderr.unlink()
+    trace.parent.rmdir()
+PY
+
+if dotnet bin/Debug/net11.0/eval.dll start --backend unknown > "$scratch/invalid.json" 2> "$scratch/invalid.stderr"; then
+  echo 'Expected invalid backend to fail' >&2
+  exit 1
+fi
+[[ ! -s "$scratch/invalid.json" ]]
+grep -q 'Usage: eval start' "$scratch/invalid.stderr"
