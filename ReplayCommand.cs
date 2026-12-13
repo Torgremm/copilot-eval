@@ -243,7 +243,7 @@ internal static class ReplayCommand
         var changed = (await RunProcessOutputAsync("git", workspace, ["diff", "--name-only", "-z", startingSha]))
             .Split('\0', StringSplitOptions.RemoveEmptyEntries);
         var untracked = (await RunProcessOutputAsync("git", workspace, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"]))
-            .Split(['\\r', '\\n'], StringSplitOptions.RemoveEmptyEntries);
+            .Split('\0', StringSplitOptions.RemoveEmptyEntries);
         return changed.Concat(untracked).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
     }
 
