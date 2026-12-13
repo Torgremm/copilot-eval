@@ -129,7 +129,7 @@ internal static class ReplayCommand
                     IWorkerTelemetry telemetry = options.Backend == "codex"
                         ? new CodexTelemetry()
                         : new CopilotTelemetry();
-                    var capture = await WorkerProcess.RunAsync(options.Backend, workspace, prompt, telemetry.RecordLine);
+                    var capture = await WorkerProcess.RunAsync(options.Backend, workspace, prompt, telemetry.RecordLine, isolateGitContext: true);
                     var observation = telemetry.Snapshot();
                     var changedPaths = await ReadChangedPathsAsync(workspace, startingSha);
                     CheckOutcome? acceptance = null;
