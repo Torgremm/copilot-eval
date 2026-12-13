@@ -10,6 +10,7 @@ Discussion record, 2026-12-13. These describe the proposed replay architecture, 
 | 004 | Measure paired runs and keep holdouts separate | Agreed direction |
 | 005 | Scope instructions and skills by .NET solution | Proposed convention |
 | 006 | Move to Azure DevOps only after the local loop works | Deferred |
+| 007 | Record the rationale for skill changes without exposing holdouts | Agreed direction |
 
 ## ADR-001 · Local, commit-addressed replay
 
@@ -36,3 +37,16 @@ Start with one explicit adjacent manifest per solution, e.g. `Payments.sln.agent
 ## ADR-006 · CI deployment comes later
 
 First prove the local loop with one known commit and real acceptance checks. Then move case preparation and scheduled evaluation into separate jobs: prepare and qualify cases ahead of time, sample one qualified case nightly with a recorded seed, and support pinning a case for manual reruns. Azure DevOps can schedule the job on an isolated worker, not on the Azure DevOps Server host. Keep limited credentials outside agent-generated code and avoid source-repo writes. Begin with a small fixed budget and keep these experiments out of required PR checks until they are reliable.
+
+## ADR-007 · Skill change decision record
+
+Use Git for the diff and the skill-change PR for a short, human-readable rationale. One record per proposed change, including rejected/reverted ones: paths and baseline/candidate revisions; observed friction with sanitized diagnosis run/span references; proposed rule and what improvement it predicts; independent acceptance, wall time and token/cost outcome from the same held-out case(s); decision (proposed, accepted, rejected, inconclusive, or reverted) and why. Record author/date and link the resulting PR and exact commit when available. The evaluator may draft the rationale; only actually observed results belong in the validation section.
+
+Keep holdout IDs, prompts, expected results, raw traces and check files outside the worker checkout, visible only to the evaluator and authorized human. A directory name or an instruction to ignore it is not isolation. For public repos put only sanitized summaries and opaque references in PRs; store supporting reports privately. Correctness and patch scope gate acceptance, time/tokens/cost measure effort, traces explain differences. Do not give ungraded runs credit for correctness or promote a skill change based just on its diagnosis ticket.
+
+PR template for a skill or instruction change:
+
+- **Observed friction:** what happened, with run/span references that are safe to share.
+- **Change + prediction:** one proposed rule, why it might help, and the expected effect.
+- **Validation:** acceptance before/after on the same held-out case(s), measured time and usage, gaps; no holdout content.
+- **Decision:** proposed / keep / reject / inconclusive / revert, and why.
