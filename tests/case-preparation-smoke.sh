@@ -15,7 +15,7 @@ base=$(git -C "$scratch/repo" rev-parse HEAD)
 
 printf 'after\n' > "$scratch/repo/sample.txt"
 git -C "$scratch/repo" add sample.txt
-git -C "$scratch/repo" commit -qm "Fix greeting\n\nRequirements: preserve the existing file format."
+git -C "$scratch/repo" commit -m "Fix greeting" -m "Requirements: preserve the existing file format."
 reference=$(git -C "$scratch/repo" rev-parse HEAD)
 
 cat > "$scratch/check/CasePreparation.Smoke.csproj" <<EOF
