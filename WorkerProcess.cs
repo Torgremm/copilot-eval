@@ -8,7 +8,8 @@ internal static class WorkerProcess
         "\n\nBefore finishing, verify the result. State what you checked and what remains uncertain.";
 
     public static async Task<ProcessCapture> RunAsync(
-        string backend, string workspace, string prompt, Action<string> onStdoutLine)
+        string backend, string workspace, string prompt, Action<string> onStdoutLine,
+        bool isolateGitContext = false)
     {
         var output = Directory.CreateTempSubdirectory("copilot-eval-");
         var tracePath = Path.Combine(output.FullName, "events.jsonl");
@@ -21,7 +22,7 @@ internal static class WorkerProcess
         string? error = null;
         try
         {
-            process.StartInfo = BuildStartInfo(backend, workspace, prompt);
+            process.StartInfo = BuildStartInfo(backend, workspace, prompt, isolateGitContext);
             if (!process.Start())
                 throw new InvalidOperationException("Could not start the worker CLI.");
 
@@ -51,7 +52,7 @@ internal static class WorkerProcess
             File.Exists(stderrPath) ? stderrPath : null);
     }
 
-    private static ProcessStartInfo BuildStartInfo(string backend, string workspace, string prompt)
+    private static ProcessStartInfo BuildStartInfo(string backend, string workspace, string prompt, bool isolateGitContext)
     {
         // Optional native launcher for installations that only add a shell shim to PATH.
         var executable = Environment.GetEnvironmentVariable($"EVAL_{backend.ToUpperInvariant()}_EXECUTABLE");
@@ -68,6 +69,19 @@ internal static class WorkerProcess
             RedirectStandardError = true,
         };
         info.Environment[WorkerFlag] = "1";
+        if (isolateGitContext)
+        {
+            // Do not inherit ambient shell/repository pointers from the source checkout.
+            info.Environment["PWD"] = Path.GetFullPath(workspace);
+            info.Environment.Remove("OLDPWD");
+            foreach (var key in new[]
+            {
+                "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_INDEX_FILE", "GIT_NAMESPACE",
+                "GIT_PREFIX", "GIT_CEILING_DIRECTORIES", "GIT_TRACE", "GIT_TRACE_SETUP"
+            })
+                info.Environment.Remove(key);
+        }
         var arguments = backend == "codex"
             ? new[] { "-a", "never", "exec", "--json", "--sandbox", "workspace-write",
                 "--skip-git-repo-check", "--", prompt + VerificationInstruction }
