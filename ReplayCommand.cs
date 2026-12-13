@@ -5,13 +5,13 @@ using System.Text;
 using System.Text.Json;
 using Eval.CasePreparation;
 
-internal sealed record ReplayCheckSpec(string Id, IReadOnlyList<ReplayFileAssertion> Assertions);
+internal sealed record ReplayCheckSpec(string Id, IReadOnlyList<ReplayFileAssertion> Assertions, IReadOnlyList<string>? AllowedPaths = null);
 internal sealed record ReplayFileAssertion(string Path, string Kind, string? Value = null);
 internal sealed record AssertionResult(string Path, string Kind, bool Passed);
 internal sealed record CheckOutcome(bool Passed, IReadOnlyList<AssertionResult> Assertions);
 internal sealed record ReplayAttempt(
     int Number, int? WorkerExitCode, string? Error, long ElapsedMs, string? WorkerAnswer,
-    string Grade, CheckOutcome? Acceptance, TelemetryReport Telemetry,
+    string Grade, string ScopeOutcome, IReadOnlyList<string> ChangedPaths, CheckOutcome? Acceptance, TelemetryReport Telemetry,
     RunTimeline Timeline, string? TracePath, string? StderrPath);
 internal sealed record ReplayReport(
     int SchemaVersion, string CaseId, string Backend, int RequestedRuns,
@@ -85,8 +85,8 @@ internal static class ReplayCommand
             ValidateCheck(check);
         }
 
-        var workRoot = Path.Combine(Path.GetTempPath(), "copilot-eval-replay-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(workRoot);
+        var qualificationRoot = Path.Combine(Path.GetTempPath(), "copilot-eval-qualification-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(qualificationRoot);
         var reportRoot = Path.GetFullPath(options.ReportDirectory ??
             Path.Combine(repo, ".copilot-eval", "runs", DateTimeOffset.UtcNow.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N")[..8]));
         Directory.CreateDirectory(reportRoot);
@@ -97,8 +97,8 @@ internal static class ReplayCommand
             CheckOutcome? reference = null;
             if (check is not null)
             {
-                var baseWorkspace = Path.Combine(workRoot, "qualification-base");
-                var referenceWorkspace = Path.Combine(workRoot, "qualification-reference");
+                var baseWorkspace = Path.Combine(qualificationRoot, "base");
+                var referenceWorkspace = Path.Combine(qualificationRoot, "reference");
                 await CreateSnapshotAsync(repo, resolved.BaseCommit, baseWorkspace, makeGitRepository: false);
                 await CreateSnapshotAsync(repo, resolved.ReferenceCommit, referenceWorkspace, makeGitRepository: false);
                 baseline = Evaluate(check, baseWorkspace);
@@ -119,47 +119,64 @@ internal static class ReplayCommand
 
             for (var number = 1; number <= options.Runs; number++)
             {
-                var workspace = Path.Combine(workRoot, $"worker-{number:D2}");
-                await CreateSnapshotAsync(repo, resolved.BaseCommit, workspace, makeGitRepository: true);
-                IWorkerTelemetry telemetry = options.Backend == "codex"
-                    ? new CodexTelemetry()
-                    : new CopilotTelemetry();
-                var capture = await WorkerProcess.RunAsync(options.Backend, workspace, prompt, telemetry.RecordLine);
-                var observation = telemetry.Snapshot();
-                CheckOutcome? acceptance = null;
-                var grade = "ungraded";
-                if (check is not null && qualification == "qualified")
+                var workerRoot = Path.Combine(Path.GetTempPath(), "copilot-eval-worker-" + Guid.NewGuid().ToString("N"));
+                var workspace = Path.Combine(workerRoot, "workspace");
+                Directory.CreateDirectory(workerRoot);
+                try
                 {
-                    acceptance = Evaluate(check, workspace);
-                    grade = acceptance.Passed ? "accepted" : "rejected";
-                }
+                    await CreateSnapshotAsync(repo, resolved.BaseCommit, workspace, makeGitRepository: true);
+                    var startingSha = (await RunProcessOutputAsync("git", workspace, ["rev-parse", "HEAD"])).Trim();
+                    IWorkerTelemetry telemetry = options.Backend == "codex"
+                        ? new CodexTelemetry()
+                        : new CopilotTelemetry();
+                    var capture = await WorkerProcess.RunAsync(options.Backend, workspace, prompt, telemetry.RecordLine);
+                    var observation = telemetry.Snapshot();
+                    var changedPaths = await ReadChangedPathsAsync(workspace, startingSha);
+                    CheckOutcome? acceptance = null;
+                    var scopeOutcome = ScopeOutcome(check, changedPaths);
+                    var grade = "ungraded";
+                    if (check is not null && qualification == "qualified" && scopeOutcome != "not_configured")
+                    {
+                        acceptance = Evaluate(check, workspace);
+                        grade = acceptance.Passed && scopeOutcome == "pass" ? "accepted" : "rejected";
+                    }
+                    else if (check is not null && qualification == "qualified")
+                    {
+                        acceptance = Evaluate(check, workspace);
+                    }
 
-                var attemptDirectory = Path.Combine(reportRoot, $"run-{number:D2}");
-                Directory.CreateDirectory(attemptDirectory);
-                var tracePath = CopyArtifact(capture.TracePath, attemptDirectory, "events.jsonl");
-                var stderrPath = CopyArtifact(capture.StderrPath, attemptDirectory, "worker.stderr");
-                var timeline = RunTimelineBuilder.Build(observation, capture.ExitCode, capture.ElapsedMs);
-                attempts.Add(new ReplayAttempt(
-                    number, capture.ExitCode, capture.Error ?? (telemetry.TurnFailed ? "Worker reported a failed turn." : null),
-                    capture.ElapsedMs, telemetry.WorkerAnswer, grade, acceptance, observation,
-                    timeline, tracePath, stderrPath));
-                Directory.Delete(workspace, recursive: true);
+                    var attemptDirectory = Path.Combine(reportRoot, $"run-{number:D2}");
+                    Directory.CreateDirectory(attemptDirectory);
+                    var tracePath = CopyArtifact(capture.TracePath, attemptDirectory, "events.jsonl");
+                    var stderrPath = CopyArtifact(capture.StderrPath, attemptDirectory, "worker.stderr");
+                    CleanupCapture(capture);
+                    var timeline = RunTimelineBuilder.Build(observation, capture.ExitCode, capture.ElapsedMs);
+                    attempts.Add(new ReplayAttempt(
+                        number, capture.ExitCode, capture.Error ?? (telemetry.TurnFailed ? "Worker reported a failed turn." : null),
+                        capture.ElapsedMs, telemetry.WorkerAnswer, grade, scopeOutcome, changedPaths, acceptance, observation,
+                        timeline, tracePath, stderrPath));
+                }
+                finally
+                {
+                    if (Directory.Exists(workerRoot)) Directory.Delete(workerRoot, recursive: true);
+                }
             }
 
             var report = new ReplayReport(
                 1, caseDescriptor.CaseId, options.Backend, options.Runs,
                 caseDescriptor.PromptSha256, qualification, baseline, reference,
                 attempts, Path.Combine(reportRoot, "case.json"),
-                Path.Combine(reportRoot, "report.json"), started, DateTimeOffset.UtcNow);
+                Path.Combine(reportRoot, "coordinator-evidence.json"), started, DateTimeOffset.UtcNow);
             var serialized = JsonSerializer.Serialize(report, Json);
             await File.WriteAllTextAsync(Path.Combine(reportRoot, "report.json"), serialized);
+            await File.WriteAllTextAsync(Path.Combine(reportRoot, "coordinator-evidence.json"), serialized);
             Console.WriteLine(serialized);
             return 0;
         }
         finally
         {
-            if (Directory.Exists(workRoot))
-                Directory.Delete(workRoot, recursive: true);
+            if (Directory.Exists(qualificationRoot))
+                Directory.Delete(qualificationRoot, recursive: true);
         }
     }
 
@@ -197,7 +214,7 @@ internal static class ReplayCommand
     private static void ValidateCheck(ReplayCheckSpec check)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(check.Id);
-        if (check.Assertions.Count == 0) throw new InvalidDataException("Acceptance check must contain at least one assertion.");
+        if (check.Assertions is null || check.Assertions.Count == 0) throw new InvalidDataException("Acceptance check must contain at least one assertion.");
         foreach (var assertion in check.Assertions)
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(assertion.Path);
@@ -207,6 +224,26 @@ internal static class ReplayCommand
                 throw new InvalidDataException($"Check {assertion.Kind} requires a value.");
             EnsureRelativePath(assertion.Path);
         }
+        if (check.AllowedPaths is not null)
+            foreach (var allowed in check.AllowedPaths) EnsureRelativePath(allowed);
+    }
+
+    private static string ScopeOutcome(ReplayCheckSpec? check, IReadOnlyList<string> changedPaths)
+    {
+        if (check?.AllowedPaths is null) return "not_configured";
+        return changedPaths.All(path => check.AllowedPaths.Any(allowed =>
+            path.Equals(allowed, StringComparison.Ordinal) ||
+            path.StartsWith(allowed.TrimEnd('/') + "/", StringComparison.Ordinal)))
+            ? "pass" : "fail";
+    }
+
+    private static async Task<IReadOnlyList<string>> ReadChangedPathsAsync(string workspace, string startingSha)
+    {
+        var changed = (await RunProcessOutputAsync("git", workspace, ["diff", "--name-only", startingSha]))
+            .Split(['\\r', '\\n'], StringSplitOptions.RemoveEmptyEntries);
+        var untracked = (await RunProcessOutputAsync("git", workspace, ["ls-files", "--others", "--exclude-standard"]))
+            .Split(['\\r', '\\n'], StringSplitOptions.RemoveEmptyEntries);
+        return changed.Concat(untracked).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
     }
 
     private static CheckOutcome Evaluate(ReplayCheckSpec check, string workspace)
@@ -270,6 +307,11 @@ internal static class ReplayCommand
 
     private static async Task RunProcessAsync(string executable, string workingDirectory, IReadOnlyList<string> arguments)
     {
+        _ = await RunProcessOutputAsync(executable, workingDirectory, arguments);
+    }
+
+    private static async Task<string> RunProcessOutputAsync(string executable, string workingDirectory, IReadOnlyList<string> arguments)
+    {
         var start = new ProcessStartInfo(executable)
         {
             WorkingDirectory = workingDirectory,
@@ -279,11 +321,21 @@ internal static class ReplayCommand
         };
         foreach (var argument in arguments) start.ArgumentList.Add(argument);
         using var process = Process.Start(start) ?? throw new InvalidOperationException($"Could not start {executable}.");
-        var stdout = await process.StandardOutput.ReadToEndAsync();
-        var stderr = await process.StandardError.ReadToEndAsync();
+        var stdoutTask = process.StandardOutput.ReadToEndAsync();
+        var stderrTask = process.StandardError.ReadToEndAsync();
         await process.WaitForExitAsync();
+        var stdout = await stdoutTask;
+        var stderr = await stderrTask;
         if (process.ExitCode != 0)
             throw new InvalidOperationException($"{executable} failed (exit {process.ExitCode}): {stderr.Trim()}");
+        return stdout;
+    }
+
+    private static void CleanupCapture(ProcessCapture capture)
+    {
+        var directory = capture.TracePath is not null ? Path.GetDirectoryName(capture.TracePath)
+            : capture.StderrPath is not null ? Path.GetDirectoryName(capture.StderrPath) : null;
+        if (directory is not null && Directory.Exists(directory)) Directory.Delete(directory, recursive: true);
     }
 
     private static string? CopyArtifact(string? source, string destination, string name)
