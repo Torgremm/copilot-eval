@@ -71,7 +71,7 @@ run_replay() {
   PWD="$repo" GIT_DIR="$repo/.git" PATH="$scratch/bin:$PATH" "$sdk" bin/Debug/net11.0/eval.dll replay "$reference" \
     --repo "$repo" --base "$base" --prompt-file "$scratch/requirements.md" \
     --check-file "$check" --report-dir "$destination" --accept-prompt "${run_args[@]}" \
-    2>"$destination.preview.log"
+    2>"$destination/preview.log"
 }
 mkdir -p "$scratch/qualified" "$scratch/scope-fail" "$scratch/ungraded"
 run_replay "$scratch/check.json" "" "$scratch/qualified" > "$scratch/qualified/stdout.json"
