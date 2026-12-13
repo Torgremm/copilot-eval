@@ -11,6 +11,7 @@ internal sealed record TimelineSpan(
 
 internal sealed record RunTimeline(
     string ProcessOutcome,
+    int? WorkerExitCode,
     long ProcessElapsedMs,
     int TimedSpanCount,
     int UntimedSpanCount,
@@ -80,6 +81,7 @@ internal static class RunTimelineBuilder
                 0 => "process_succeeded",
                 _ => "process_failed"
             },
+            workerExitCode,
             Math.Max(0, processElapsedMs),
             spans.Count(s => s.DurationMs.HasValue),
             spans.Count(s => !s.DurationMs.HasValue),
@@ -124,7 +126,7 @@ internal static class RunTimelineText
         var lines = new List<string>
         {
             "Tool timeline (observed events only)",
-            $"Process: {timeline.ProcessOutcome}; elapsed: {timeline.ProcessElapsedMs} ms",
+            $"Process: {timeline.ProcessOutcome} (exit {(timeline.WorkerExitCode?.ToString(CultureInfo.InvariantCulture) ?? "unavailable")}); elapsed: {timeline.ProcessElapsedMs} ms",
             $"Spans: {timeline.Spans.Count}; timed: {timeline.TimedSpanCount}; timing unavailable: {timeline.UntimedSpanCount}; incomplete: {timeline.IncompleteSpanCount}; overlapping pairs: {timeline.OverlapPairCount}"
         };
 

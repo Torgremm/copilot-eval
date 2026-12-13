@@ -27,7 +27,7 @@ var calls = new[]
 };
 var telemetry = new TelemetryReport(9, 0, 0, 0, new Dictionary<string, int>(), calls);
 var timeline = RunTimelineBuilder.Build(telemetry, 0, 9000);
-if (timeline.ProcessOutcome != "process_succeeded" || timeline.ProcessElapsedMs != 9000) throw new Exception("process status");
+if (timeline.ProcessOutcome != "process_succeeded" || timeline.WorkerExitCode != 0 || timeline.ProcessElapsedMs != 9000) throw new Exception("process status");
 if (timeline.TimedSpanCount != 2 || timeline.UntimedSpanCount != 3) throw new Exception("timing coverage");
 if (timeline.OverlapPairCount != 1) throw new Exception("overlap");
 if (timeline.IncompleteSpanCount != 2) throw new Exception("gaps");
@@ -35,7 +35,7 @@ if (timeline.Spans.Single(s => s.Tool == "edit").Observation != "start_without_c
 var text = RunTimelineText.Render(timeline);
 if (!text.Contains("not evidence of model thinking time", StringComparison.Ordinal)) throw new Exception("gap caveat");
 if (text.Contains("private.txt", StringComparison.Ordinal)) throw new Exception("private path leaked");
-if (RunTimelineBuilder.Build(telemetry, 7, 3).ProcessOutcome != "process_failed") throw new Exception("failed process");
+if (RunTimelineBuilder.Build(telemetry, 7, 3).ProcessOutcome != "process_failed" || RunTimelineBuilder.Build(telemetry, 7, 3).WorkerExitCode != 7) throw new Exception("failed process");
 Console.WriteLine("Timeline fixture checks passed.");
     }
 }
