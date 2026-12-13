@@ -66,13 +66,15 @@ chmod +x "$scratch/bin/copilot"
 "$sdk" build --nologo >/dev/null
 run_replay() {
   local check="$1" runs="$2" destination="$3"
+  local run_args=()
+  if [[ -n "$runs" ]]; then run_args=(--runs "$runs"); fi
   PWD="$repo" GIT_DIR="$repo/.git" PATH="$scratch/bin:$PATH" "$sdk" bin/Debug/net11.0/eval.dll replay "$reference" \
     --repo "$repo" --base "$base" --prompt-file "$scratch/requirements.md" \
-    --check-file "$check" --runs "$runs" --report-dir "$destination" --accept-prompt \
+    --check-file "$check" --report-dir "$destination" --accept-prompt "${run_args[@]}" \
     2>"$destination.preview.log"
 }
 mkdir -p "$scratch/qualified" "$scratch/scope-fail" "$scratch/ungraded"
-run_replay "$scratch/check.json" 3 "$scratch/qualified" > "$scratch/qualified/stdout.json"
+run_replay "$scratch/check.json" "" "$scratch/qualified" > "$scratch/qualified/stdout.json"
 SCOPE_IGNORED=1 run_replay "$scratch/scope-fail.json" 1 "$scratch/scope-fail" > "$scratch/scope-fail/stdout.json"
 mkdir -p "$scratch/worker-fail"
 FAKE_EXIT=7 run_replay "$scratch/check.json" 1 "$scratch/worker-fail" > "$scratch/worker-fail/stdout.json"
