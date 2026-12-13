@@ -320,6 +320,15 @@ internal static class ReplayCommand
             RedirectStandardError = true
         };
         foreach (var argument in arguments) start.ArgumentList.Add(argument);
+        start.Environment["PWD"] = Path.GetFullPath(workingDirectory);
+        start.Environment.Remove("OLDPWD");
+        foreach (var key in new[]
+        {
+            "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_INDEX_FILE", "GIT_NAMESPACE",
+            "GIT_PREFIX", "GIT_CEILING_DIRECTORIES"
+        })
+            start.Environment.Remove(key);
         using var process = Process.Start(start) ?? throw new InvalidOperationException($"Could not start {executable}.");
         var stdoutTask = process.StandardOutput.ReadToEndAsync();
         var stderrTask = process.StandardError.ReadToEndAsync();
