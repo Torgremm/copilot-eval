@@ -80,7 +80,7 @@ Check(ungraded.Qualification == "ungraded", "missing check results must be ungra
 Check(QualificationResult.Evaluate("x", false, false).Status == "rejected", "check failing on both revisions is rejected");
 Check(QualificationResult.Evaluate("x", true, true).Status == "rejected", "check passing on both revisions is rejected");
 
-var descriptorPath = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"), "case.json");
+var descriptorPath = Path.Combine(Path.GetDirectoryName(repo)!, "case.json");
 await frozen.SaveNewAsync(descriptorPath);
 var loaded = await CaseDescriptor.LoadAsync(descriptorPath);
 Check(loaded.PromptSha256 == frozen.PromptSha256 && loaded.Prompt == frozen.Prompt, "persisted prompt must round-trip");
