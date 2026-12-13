@@ -361,7 +361,7 @@ internal static class ReplayCommand
         var relative = Path.GetRelativePath(repo, path);
         if (!Path.IsPathRooted(relative) && relative != ".." &&
             !relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal))
-            throw new InvalidOperationException($"{label} must be outside the source repository so the worker cannot read it.");
+            throw new InvalidOperationException($"{label} must be outside the source repository to keep it out of the archived checkout; this is not a confidentiality boundary.");
     }
 
     private static string SafePath(string root, string relative)
