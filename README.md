@@ -17,6 +17,37 @@ On Windows, make the native `copilot.exe` or `codex.exe` available on PATH. If t
 
 The report adds a `backend` field while retaining the existing version-2 report fields. It includes elapsed time, the child exit code, the last captured assistant message when available, and paths to the raw event trace and worker stderr. Trace and stderr files remain local under the system temporary directory and may contain sensitive task content. Do not commit or share them by default.
 
+## Local replay MVP
+
+Run from a checkout containing the historical commit:
+
+```sh
+dotnet run --project eval.csproj -- replay <reference-commit> \
+  --prompt-file requirements.txt --check-file check.json --runs 3 --backend copilot
+```
+
+The prompt is previewed on stderr before any worker starts; type `yes` to approve it. `--accept-prompt` is available for scripted runs and still prints the preview. If `--prompt-file` is omitted, the commit subject/body are used as a draft; review them carefully for implementation clues before approval. Prompt generation makes no model/API call.
+
+Each trial gets a `git archive` snapshot of the base in a new temporary Git repository containing one synthetic commit. The original `.git`, commit history, remotes and reference revision are not copied into that worker checkout. Trials run sequentially, defaulting to three (allowed: 1–5); each worker run has the existing five-minute timeout. This is a disposable checkout boundary, not an OS sandbox: Copilot runs with the permissions of the invoking account, so only use a trusted backend and a safe local environment.
+
+An optional check JSON is a **local declarative file assertion**, not an arbitrary shell command; its path must be outside the source repository. Example:
+
+```json
+{
+  "id": "greeting-v1",
+  "allowedPaths": ["src/Greeting.cs", "tests"],
+  "assertions": [
+    { "path": "src/Greeting.cs", "kind": "file_contains", "value": "Hello" }
+  ]
+}
+```
+
+Supported assertion kinds: `file_exists`, `file_contains`, and `file_not_contains`. Paths are relative and checked without following symlinks. For a case to be graded, all assertions must fail on the base and pass on the reference, and `allowedPaths` must be specified. With no check, a check that does not distinguish base from reference, or no configured patch-scope allowlist, the run remains diagnostic and ungraded. A passing worker check outside the allowed path is rejected. Worker exit, independent behavior check, patch scope, and elapsed time are reported separately; model tokens/cost are not available from these CLI streams.
+
+The default output folder is local `.copilot-eval/runs/` under the source repository. It contains the frozen case descriptor (including the private reference SHA), a structured report and sanitized coordinator-evidence JSON, plus local raw event traces and stderr. Do not share these artifacts publicly without reviewing them. The worker receives only the approved prompt and its base snapshot, never the case descriptor or check file. No coordinator/model call is made; the evidence artifact is available for a separately authorized, read-only review.
+
+Run `bash tests/replay-smoke.sh` with the .NET 11 SDK. The fixture uses authored toy commits, a fake Copilot executable, and local checks; it makes no paid/model requests.
+
 ## Telemetry and the JSON report
 
 Follow the data through the entry point, worker process, and backend parser:
