@@ -5,10 +5,11 @@ using System.Text;
 using System.Text.Json;
 using Eval.CasePreparation;
 
-internal sealed record ReplayCheckSpec(string Id, IReadOnlyList<ReplayFileAssertion> Assertions, IReadOnlyList<string>? AllowedPaths = null);
+internal sealed record ReplayCheckSpec(string Id, IReadOnlyList<ReplayFileAssertion>? Assertions = null,
+    IReadOnlyList<string>? AllowedPaths = null, string Kind = "files");
 internal sealed record ReplayFileAssertion(string Path, string Kind, string? Value = null);
 internal sealed record AssertionResult(string Path, string Kind, bool Passed);
-internal sealed record CheckOutcome(bool Passed, IReadOnlyList<AssertionResult> Assertions);
+internal sealed record CheckOutcome(bool Passed, IReadOnlyList<AssertionResult> Assertions, string Kind = "files");
 internal sealed record ReplayAttempt(
     int Number, int? WorkerExitCode, string? Error, long ElapsedMs, string? WorkerAnswer,
     string Grade, string ScopeOutcome, IReadOnlyList<string> ChangedPaths, CheckOutcome? Acceptance, TelemetryReport Telemetry,
@@ -24,14 +25,15 @@ internal sealed record ReplayReport(
 /// Local, sequential replay orchestration. It snapshots only the requested base with
 /// git archive, creates a new synthetic one-commit repository for each worker, and
 /// never places the original repository's .git directory or reference commit in a
-/// worker checkout. Acceptance checks are declarative file assertions, not commands.
+/// worker checkout. Checks are file assertions or a separately provisioned behavioral grader.
 /// </summary>
 internal static class ReplayCommand
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
     {
         WriteIndented = true,
-        PropertyNameCaseInsensitive = true
+        PropertyNameCaseInsensitive = true,
+        AllowDuplicateProperties = false
     };
 
     public static async Task<int> RunAsync(string[] args)
@@ -44,6 +46,24 @@ internal static class ReplayCommand
 
         var started = DateTimeOffset.UtcNow;
         var repo = Path.GetFullPath(options.Repository ?? ".");
+        ReplayCheckSpec? check = null;
+        if (options.CheckFile is not null)
+        {
+            var checkPath = Path.GetFullPath(options.CheckFile);
+            EnsureOutsideRepository(repo, checkPath, "Acceptance check file");
+            check = JsonSerializer.Deserialize<ReplayCheckSpec>(await File.ReadAllTextAsync(checkPath), Json)
+                ?? throw new InvalidDataException("Acceptance check file is empty.");
+            ValidateCheck(check);
+        }
+
+        if ((check?.Kind == "behavior") != (options.RequestHandle is not null))
+            throw new InvalidDataException("A behavior check and --grader-pipes must be supplied together.");
+        using var grader = options.RequestHandle is null ? null :
+            new BehaviorGrader(options.RequestHandle, options.ReplyHandle!, check!);
+
+        Task<CheckOutcome> CheckAsync(string workspace) =>
+            grader?.EvaluateAsync(workspace) ?? Task.FromResult(Evaluate(check!, workspace));
+
         var resolved = await new GitCaseResolver(repo).ResolveAsync(options.Reference, options.Base);
         string prompt;
         string origin;
@@ -75,16 +95,6 @@ internal static class ReplayCommand
                 throw new InvalidOperationException("Prompt was not approved; no worker was started.");
         }
 
-        ReplayCheckSpec? check = null;
-        if (options.CheckFile is not null)
-        {
-            var checkPath = Path.GetFullPath(options.CheckFile);
-            EnsureOutsideRepository(repo, checkPath, "Acceptance check file");
-            check = JsonSerializer.Deserialize<ReplayCheckSpec>(await File.ReadAllTextAsync(checkPath), Json)
-                ?? throw new InvalidDataException("Acceptance check file is empty.");
-            ValidateCheck(check);
-        }
-
         var qualificationRoot = Path.Combine(Path.GetTempPath(), "copilot-eval-qualification-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(qualificationRoot);
         var reportRoot = Path.GetFullPath(options.ReportDirectory ??
@@ -101,8 +111,8 @@ internal static class ReplayCommand
                 var referenceWorkspace = Path.Combine(qualificationRoot, "reference");
                 await CreateSnapshotAsync(repo, resolved.BaseCommit, baseWorkspace, makeGitRepository: false);
                 await CreateSnapshotAsync(repo, resolved.ReferenceCommit, referenceWorkspace, makeGitRepository: false);
-                baseline = Evaluate(check, baseWorkspace);
-                reference = Evaluate(check, referenceWorkspace);
+                baseline = await CheckAsync(baseWorkspace);
+                reference = await CheckAsync(referenceWorkspace);
             }
 
             var caseDescriptor = CaseDescriptor.Freeze(
@@ -117,7 +127,9 @@ internal static class ReplayCommand
             var qualification = caseDescriptor.Qualification;
             var attempts = new List<ReplayAttempt>(options.Runs);
 
-            for (var number = 1; number <= options.Runs; number++)
+            // An invalid behavior case must never consume a paid worker attempt.
+            var runs = grader is not null && qualification != "qualified" ? 0 : options.Runs;
+            for (var number = 1; number <= runs; number++)
             {
                 var workerRoot = Path.Combine(Path.GetTempPath(), "copilot-eval-worker-" + Guid.NewGuid().ToString("N"));
                 var workspace = Path.Combine(workerRoot, "workspace");
@@ -125,32 +137,37 @@ internal static class ReplayCommand
                 try
                 {
                     await CreateSnapshotAsync(repo, resolved.BaseCommit, workspace, makeGitRepository: true);
-                    var startingSha = (await RunProcessOutputAsync("git", workspace, ["rev-parse", "HEAD"])).Trim();
+                    var startingSha = grader is null ? (await RunProcessOutputAsync("git", workspace, ["rev-parse", "HEAD"])).Trim() : null;
+                    var before = grader is null ? null : WorkspaceFiles.Snapshot(workspace);
                     IWorkerTelemetry telemetry = options.Backend == "codex"
                         ? new CodexTelemetry()
                         : new CopilotTelemetry();
                     var capture = await WorkerProcess.RunAsync(options.Backend, workspace, prompt, telemetry.RecordLine, isolateGitContext: true);
-                    var observation = telemetry.Snapshot();
-                    var changedPaths = await ReadChangedPathsAsync(workspace, startingSha);
-                    CheckOutcome? acceptance = null;
-                    var scopeOutcome = ScopeOutcome(check, changedPaths);
-                    var grade = "ungraded";
-                    if (check is not null && qualification == "qualified" && scopeOutcome != "not_configured")
-                    {
-                        acceptance = Evaluate(check, workspace);
-                        var workerSucceeded = capture.Error is null && capture.ExitCode == 0 && !telemetry.TurnFailed;
-                        grade = workerSucceeded && acceptance.Passed && scopeOutcome == "pass" ? "accepted" : "rejected";
-                    }
-                    else if (check is not null && qualification == "qualified")
-                    {
-                        acceptance = Evaluate(check, workspace);
-                    }
-
                     var attemptDirectory = Path.Combine(reportRoot, $"run-{number:D2}");
                     Directory.CreateDirectory(attemptDirectory);
                     var tracePath = CopyArtifact(capture.TracePath, attemptDirectory, "events.jsonl");
                     var stderrPath = CopyArtifact(capture.StderrPath, attemptDirectory, "worker.stderr");
                     CleanupCapture(capture);
+                    var observation = telemetry.Snapshot();
+                    var changedPaths = before is null
+                        ? await ReadChangedPathsAsync(workspace, startingSha!)
+                        : WorkspaceFiles.Changes(before, workspace);
+                    CheckOutcome? acceptance = null;
+                    var scopeOutcome = ScopeOutcome(check, changedPaths);
+                    var grade = "ungraded";
+                    if (check is not null && qualification == "qualified")
+                    {
+                        // Never send an out-of-scope behavior patch for execution.
+                        if (grader is null || scopeOutcome == "pass")
+                            acceptance = await CheckAsync(workspace);
+                        if (scopeOutcome != "not_configured")
+                        {
+                            var workerSucceeded = capture.Error is null && capture.ExitCode == 0 && !telemetry.TurnFailed;
+                            grade = workerSucceeded && acceptance?.Passed == true && scopeOutcome == "pass"
+                                ? "accepted" : "rejected";
+                        }
+                    }
+
                     var timeline = RunTimelineBuilder.Build(observation, capture.ExitCode, capture.ElapsedMs);
                     attempts.Add(new ReplayAttempt(
                         number, capture.ExitCode, capture.Error ?? (telemetry.TurnFailed ? "Worker reported a failed turn." : null),
@@ -184,7 +201,7 @@ internal static class ReplayCommand
     private static bool TryParse(string[] args, out Options options, out string error)
     {
         options = new Options();
-        error = "Usage: eval replay <commit> [--base <sha>] [--repo <path>] [--prompt-file <path>] [--check-file <json>] [--backend codex|copilot] [--runs 1..5] [--report-dir <path>] [--accept-prompt]";
+        error = "Usage: eval replay <commit> [--base <sha>] [--repo <path>] [--prompt-file <path>] [--check-file <json>] [--grader-pipes <write-handle> <read-handle>] [--backend codex|copilot] [--runs 1..5] [--report-dir <path>] [--accept-prompt]";
         var usage = error;
         if (args.Length < 2 || args[0] != "replay") return false;
         options.Reference = args[1];
@@ -197,6 +214,10 @@ internal static class ReplayCommand
                 case "--repo": options.Repository = Value(); break;
                 case "--prompt-file": options.PromptFile = Value(); break;
                 case "--check-file": options.CheckFile = Value(); break;
+                case "--grader-pipes":
+                    options.RequestHandle = Value();
+                    options.ReplyHandle = Value();
+                    break;
                 case "--report-dir": options.ReportDirectory = Value(); break;
                 case "--backend":
                     options.Backend = Value();
@@ -216,6 +237,12 @@ internal static class ReplayCommand
     private static void ValidateCheck(ReplayCheckSpec check)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(check.Id);
+        if (check.Kind == "behavior")
+        {
+            BehaviorGrader.Validate(check);
+            return;
+        }
+        if (check.Kind != "files") throw new InvalidDataException("Unknown acceptance check kind.");
         if (check.Assertions is null || check.Assertions.Count == 0) throw new InvalidDataException("Acceptance check must contain at least one assertion.");
         foreach (var assertion in check.Assertions)
         {
@@ -233,6 +260,8 @@ internal static class ReplayCommand
     private static string ScopeOutcome(ReplayCheckSpec? check, IReadOnlyList<string> changedPaths)
     {
         if (check?.AllowedPaths is null) return "not_configured";
+        if (check.Kind == "behavior")
+            return changedPaths.All(path => check.AllowedPaths.Contains(path, StringComparer.Ordinal)) ? "pass" : "fail";
         return changedPaths.All(path => check.AllowedPaths.Any(allowed =>
             path.Equals(allowed, StringComparison.Ordinal) ||
             path.StartsWith(allowed.TrimEnd('/') + "/", StringComparison.Ordinal)))
@@ -243,7 +272,7 @@ internal static class ReplayCommand
     {
         var changed = (await RunProcessOutputAsync("git", workspace, ["diff", "--name-only", "-z", startingSha]))
             .Split('\0', StringSplitOptions.RemoveEmptyEntries);
-        var untracked = (await RunProcessOutputAsync("git", workspace, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"]))
+        var untracked = (await RunProcessOutputAsync("git", workspace, ["ls-files", "--others", "-z"]))
             .Split('\0', StringSplitOptions.RemoveEmptyEntries);
         return changed.Concat(untracked).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
     }
@@ -251,7 +280,7 @@ internal static class ReplayCommand
     private static CheckOutcome Evaluate(ReplayCheckSpec check, string workspace)
     {
         var results = new List<AssertionResult>();
-        foreach (var assertion in check.Assertions)
+        foreach (var assertion in check.Assertions!)
         {
             var path = SafePath(workspace, assertion.Path);
             var exists = File.Exists(path);
@@ -365,7 +394,7 @@ internal static class ReplayCommand
             throw new InvalidOperationException($"{label} must be outside the source repository to keep it out of the archived checkout; this is not a confidentiality boundary.");
     }
 
-    private static string SafePath(string root, string relative)
+    internal static string SafePath(string root, string relative)
     {
         EnsureRelativePath(relative);
         var fullRoot = Path.GetFullPath(root) + Path.DirectorySeparatorChar;
@@ -397,6 +426,8 @@ internal static class ReplayCommand
         public string? Base { get; set; }
         public string? Repository { get; set; }
         public string? PromptFile { get; set; }
+        public string? RequestHandle { get; set; }
+        public string? ReplyHandle { get; set; }
         public string? CheckFile { get; set; }
         public string? ReportDirectory { get; set; }
         public string Backend { get; set; } = "copilot";

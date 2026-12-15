@@ -30,7 +30,7 @@ The prompt is previewed on stderr before any worker starts; type `yes` to approv
 
 Each trial gets a `git archive` snapshot of the base in a new temporary Git repository containing one synthetic commit. The original `.git`, commit history, remotes and reference revision are not copied into that worker checkout. Trials run sequentially, defaulting to three (allowed: 1–5); each worker run has the existing five-minute timeout. This is a disposable checkout boundary, not an OS sandbox: Copilot runs with the permissions of the invoking account, so only use a trusted backend and a safe local environment.
 
-An optional check JSON is a **local declarative file assertion**, not an arbitrary shell command; its path must be outside the source repository. Example:
+The optional check JSON must be outside the source repository. The default check uses **declarative file assertions**, not an arbitrary shell command. Example:
 
 ```json
 {
@@ -42,11 +42,67 @@ An optional check JSON is a **local declarative file assertion**, not an arbitra
 }
 ```
 
-Supported assertion kinds: `file_exists`, `file_contains`, and `file_not_contains`. Paths are relative and checked without following symlinks. For a case to be graded, all assertions must fail on the base and pass on the reference, and `allowedPaths` must be specified. With no check, a check that does not distinguish base from reference, or no configured patch-scope allowlist, the run remains diagnostic and ungraded. A passing worker check outside the allowed path is rejected. Worker exit, independent behavior check, patch scope, and elapsed time are reported separately; model tokens/cost are not available from these CLI streams.
+Supported assertion kinds: `file_exists`, `file_contains`, and `file_not_contains`. Paths are relative and checked without following symlinks. For a case to be graded, the aggregate check must fail on the base and pass on the reference, and `allowedPaths` must be specified. With no check, a check that does not distinguish base from reference, or no configured patch-scope allowlist, the run remains diagnostic and ungraded. A passing worker check outside the allowed path is rejected. Worker exit, independent behavior check, patch scope, and elapsed time are reported separately; model tokens/cost are not available from these CLI streams.
 
 The default output folder is local `.copilot-eval/runs/` under the source repository. It contains the frozen case descriptor (including the private reference SHA), a structured report and sanitized coordinator-evidence JSON, plus local raw event traces and stderr. Do not share these artifacts publicly without reviewing them. The CLI passes workers only the approved prompt and base snapshot; it does not pass the case descriptor or check-file path/content. This is not filesystem confidentiality: a same-account worker may be able to read other files allowed to that account. Do not use secrets or holdout material, and do not treat the disposable checkout as a security sandbox. No coordinator/model call is made; the evidence artifact is available for a separately authorized, read-only review.
 
 Run `bash tests/replay-smoke.sh` with the .NET 11 SDK. The fixture uses authored toy commits, a fake Copilot executable, and local checks; it makes no paid/model requests.
+
+## Independent behavior checks for replay
+
+A trusted parent can grade **behavior** instead of matching file text. Build first,
+then run `python3 tests/behavior-grader.py` on Linux for an end-to-end example
+using authored toy data, fake workers, and no model requests. The grader tests a
+temperature conversion at several inputs; a wrong patch is rejected even when the
+worker exits zero and says its tests passed.
+
+The parent owns the check and creates two anonymous pipes. It launches the built
+DLL directly with the usual replay arguments plus
+`--check-file <private-json> --grader-pipes <request-write-handle> <reply-read-handle>`.
+Pass only those two pipe ends to eval, close their copies in the parent, and drain
+stdout/stderr alongside the protocol. Use a reviewed prompt file and
+`--accept-prompt` for noninteractive use. The JSON file looks like this:
+
+```json
+{"kind":"behavior","id":"metric-conversion-v1","allowedPaths":["conversion.json"]}
+```
+
+Here `allowedPaths` is **both** the exact file-edit scope and the complete set of
+input files submitted for grading. Use 1–64 existing relative files, no folders
+or globs, at most 2 MiB total per request. Don't submit the full repository.
+The grader should overlay those files onto the same fixed, independently prepared
+base for every trial. A historical reference that needs other source changes
+will not qualify unless those files are explicitly included.
+
+### Local grader protocol v1
+
+Each request is a single UTF-8 JSON line:
+`{"version":1,"nonce":"...","checkId":"metric-conversion-v1","files":{"conversion.json":"...base64..."}}`.
+The grader returns one flushed JSON line, at most 1024 bytes including the LF:
+`{"version":1,"nonce":"...","verdict":"pass"}`. Echo the request nonce. Return
+`fail` only for a completed behavioral mismatch. Signal infrastructure failure
+with `error` or close the pipe. A stale, malformed, unavailable or timed-out
+verdict aborts replay with nonzero exit, not an incorrect grade. Each exchange
+has a two-minute deadline. The grader must independently validate the check ID,
+file set, and data; never execute commands from either the source or the case.
+
+The parent receives base and reference first. Only fail/pass qualifies; otherwise
+the report has no attempts and no worker was started. Each in-scope attempt is
+then checked independently. A failed worker process or turn still rejects a
+passing patch. Out-of-scope changes are rejected without sending candidate data
+(`acceptance: null`). Behavior-mode scope compares files including ignored and new
+files, without trusting the worker's Git index. Links are not supported.
+
+**Isolation is a deployment requirement.** Pipe handles are not inherited by the
+worker and the CLI neither starts a grader executable nor copies private tests
+into the worker checkout. This is not a sandbox. The fixture evaluates inert
+data only. For untrusted workers use a separate OS security boundary with no
+access to the grader, reports, parent processes, credentials or private check.
+Terminate the worker and descendants before snapshotting. If grading executable
+code, build and run it in a separate disposable, resource-limited environment
+without network or access to the trusted verdict channel; keep assertions on
+the trusted side. Do not run candidate builds on the grader host. The protocol
+itself does not supply that isolation. The fixture exercises Linux, not Windows.
 
 ## Telemetry and the JSON report
 
@@ -63,6 +119,6 @@ Follow the data through the entry point, worker process, and backend parser:
 
 Event shapes follow [GitHub's Copilot event reference](https://github.com/github/copilot-sdk/blob/main/docs/features/streaming-events.md#tool-execution-events) and [Codex CLI JSONL events](https://developers.openai.com/blog/eval-skills). Codex reports observed command, file-change, MCP and web-search items. Its file-change events can be completion-only, and the report does not infer file reads from command strings or invent timestamps or success values. The backends do not necessarily emit equivalent events; a shell event is not a filesystem trace.
 
-Successful process exit is not a correctness verdict. This starter does not execute acceptance checks, record every filesystem access, or rank subagents. It does not enable blanket Copilot tool permissions. Keep acceptance checks separate from the worker prompt when adding grading.
+Successful process exit is not a correctness verdict. The `start` command does not execute acceptance checks, record every filesystem access, or rank subagents. It does not enable blanket Copilot tool permissions. Keep acceptance checks separate from the worker prompt when adding grading.
 
 Run `bash tests/smoke.sh` on a Unix-like runner with the .NET 11 SDK. It uses fake Copilot and Codex executables and makes no model requests. This does not prove live event coverage for an installed CLI version.
