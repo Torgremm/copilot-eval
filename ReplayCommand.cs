@@ -13,13 +13,13 @@ internal sealed record CheckOutcome(bool Passed, IReadOnlyList<AssertionResult> 
 internal sealed record ReplayAttempt(
     int Number, int? WorkerExitCode, string? Error, long ElapsedMs, string? WorkerAnswer,
     string Grade, string ScopeOutcome, IReadOnlyList<string> ChangedPaths, CheckOutcome? Acceptance, TelemetryReport Telemetry,
-    RunTimeline Timeline, string? TracePath, string? StderrPath);
+    RunTimeline Timeline, string? TracePath, string? StderrPath, ModelEvidence ModelEvidence);
 internal sealed record ReplayReport(
     int SchemaVersion, string CaseId, string Backend, int RequestedRuns,
     string PromptSha256, string Qualification, CheckOutcome? BaseCheck,
     CheckOutcome? ReferenceCheck, IReadOnlyList<ReplayAttempt> Attempts,
     string CaseDescriptorPath, string CoordinatorEvidencePath, DateTimeOffset StartedAtUtc,
-    DateTimeOffset FinishedAtUtc);
+    DateTimeOffset FinishedAtUtc, string? RequestedModel);
 
 /// <summary>
 /// Local, sequential replay orchestration. It snapshots only the requested base with
@@ -142,7 +142,9 @@ internal static class ReplayCommand
                     IWorkerTelemetry telemetry = options.Backend == "codex"
                         ? new CodexTelemetry()
                         : new CopilotTelemetry();
-                    var capture = await WorkerProcess.RunAsync(options.Backend, workspace, prompt, telemetry.RecordLine, isolateGitContext: true);
+                    var capture = await WorkerProcess.RunAsync(options.Backend, workspace, prompt, telemetry.RecordLine,
+                        isolateGitContext: true, model: options.Model);
+                    var modelEvidence = ModelEvidence.Create(options.Model, telemetry);
                     var attemptDirectory = Path.Combine(reportRoot, $"run-{number:D2}");
                     Directory.CreateDirectory(attemptDirectory);
                     var tracePath = CopyArtifact(capture.TracePath, attemptDirectory, "events.jsonl");
@@ -160,7 +162,7 @@ internal static class ReplayCommand
                         // Never send an out-of-scope behavior patch for execution.
                         if (grader is null || scopeOutcome == "pass")
                             acceptance = await CheckAsync(workspace);
-                        if (scopeOutcome != "not_configured")
+                        if (scopeOutcome != "not_configured" && modelEvidence.CanScore)
                         {
                             var workerSucceeded = capture.Error is null && capture.ExitCode == 0 && !telemetry.TurnFailed;
                             grade = workerSucceeded && acceptance?.Passed == true && scopeOutcome == "pass"
@@ -172,7 +174,9 @@ internal static class ReplayCommand
                     attempts.Add(new ReplayAttempt(
                         number, capture.ExitCode, capture.Error ?? (telemetry.TurnFailed ? "Worker reported a failed turn." : null),
                         capture.ElapsedMs, telemetry.WorkerAnswer, grade, scopeOutcome, changedPaths, acceptance, observation,
-                        timeline, tracePath, stderrPath));
+                        timeline, tracePath, stderrPath, modelEvidence));
+                    // Do not repeat a pinned attempt with missing or contradictory evidence.
+                    if (!modelEvidence.CanScore) break;
                 }
                 finally
                 {
@@ -184,7 +188,7 @@ internal static class ReplayCommand
                 1, caseDescriptor.CaseId, options.Backend, options.Runs,
                 caseDescriptor.PromptSha256, qualification, baseline, reference,
                 attempts, Path.Combine(reportRoot, "case.json"),
-                Path.Combine(reportRoot, "coordinator-evidence.json"), started, DateTimeOffset.UtcNow);
+                Path.Combine(reportRoot, "coordinator-evidence.json"), started, DateTimeOffset.UtcNow, options.Model);
             var serialized = JsonSerializer.Serialize(report, Json);
             await File.WriteAllTextAsync(Path.Combine(reportRoot, "report.json"), serialized);
             await File.WriteAllTextAsync(Path.Combine(reportRoot, "coordinator-evidence.json"), serialized);
@@ -201,7 +205,7 @@ internal static class ReplayCommand
     private static bool TryParse(string[] args, out Options options, out string error)
     {
         options = new Options();
-        error = "Usage: eval replay <commit> [--base <sha>] [--repo <path>] [--prompt-file <path>] [--check-file <json>] [--grader-pipes <write-handle> <read-handle>] [--backend codex|copilot] [--runs 1..5] [--report-dir <path>] [--accept-prompt]";
+        error = "Usage: eval replay <commit> [--base <sha>] [--repo <path>] [--prompt-file <path>] [--check-file <json>] [--grader-pipes <write-handle> <read-handle>] [--backend codex|copilot] [--model <model-id>] [--runs 1..5] [--report-dir <path>] [--accept-prompt]";
         var usage = error;
         if (args.Length < 2 || args[0] != "replay") return false;
         options.Reference = args[1];
@@ -222,6 +226,11 @@ internal static class ReplayCommand
                 case "--backend":
                     options.Backend = Value();
                     if (options.Backend is not ("copilot" or "codex")) return false;
+                    break;
+                case "--model":
+                    if (options.Model is not null) return false;
+                    options.Model = Value();
+                    if (!ModelEvidence.IsLiteralId(options.Model)) return false;
                     break;
                 case "--runs":
                     if (!int.TryParse(Value(), out var runs) || runs is < 1 or > 5) return false;
@@ -431,6 +440,7 @@ internal static class ReplayCommand
         public string? CheckFile { get; set; }
         public string? ReportDirectory { get; set; }
         public string Backend { get; set; } = "copilot";
+        public string? Model { get; set; } = null;
         public int Runs { get; set; } = 3;
         public bool AcceptPrompt { get; set; }
     }
