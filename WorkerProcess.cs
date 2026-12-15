@@ -9,11 +9,12 @@ internal static class WorkerProcess
 
     public static async Task<ProcessCapture> RunAsync(
         string backend, string workspace, string prompt, Action<string> onStdoutLine,
-        bool isolateGitContext = false, string? model = null)
+        bool isolateGitContext = false, string? model = null, CopilotControls? copilot = null)
     {
         var output = Directory.CreateTempSubdirectory("copilot-eval-");
         var tracePath = Path.Combine(output.FullName, "events.jsonl");
         var stderrPath = Path.Combine(output.FullName, "worker.stderr");
+        var usagePath = copilot?.SaveUsage == true ? Path.Combine(output.FullName, "copilot-usage.json") : null;
         using var process = new Process();
 
         var timer = Stopwatch.StartNew();
@@ -22,7 +23,7 @@ internal static class WorkerProcess
         string? error = null;
         try
         {
-            process.StartInfo = BuildStartInfo(backend, workspace, prompt, isolateGitContext, model);
+            process.StartInfo = BuildStartInfo(backend, workspace, prompt, isolateGitContext, model, copilot, usagePath);
             if (!process.Start())
                 throw new InvalidOperationException("Could not start the worker CLI.");
 
@@ -49,10 +50,10 @@ internal static class WorkerProcess
 
         return new ProcessCapture(exitCode, error, timer.ElapsedMilliseconds,
             File.Exists(tracePath) ? tracePath : null,
-            File.Exists(stderrPath) ? stderrPath : null);
+            File.Exists(stderrPath) ? stderrPath : null, usagePath);
     }
 
-    private static ProcessStartInfo BuildStartInfo(string backend, string workspace, string prompt, bool isolateGitContext, string? model)
+    private static string GetExecutable(string backend)
     {
         // Optional native launcher for installations that only add a shell shim to PATH.
         var executable = Environment.GetEnvironmentVariable($"EVAL_{backend.ToUpperInvariant()}_EXECUTABLE");
@@ -61,7 +62,25 @@ internal static class WorkerProcess
         else if (!Path.IsPathFullyQualified(executable) ||
                  (OperatingSystem.IsWindows() && !Path.GetExtension(executable).Equals(".exe", StringComparison.OrdinalIgnoreCase)))
             throw new InvalidOperationException($"EVAL_{backend.ToUpperInvariant()}_EXECUTABLE must be an absolute path to a native executable.");
-        var info = new ProcessStartInfo(executable)
+        return executable;
+    }
+
+    public static string ResolveCopilotForPreflight()
+    {
+        var executable = GetExecutable("copilot");
+        if (Path.IsPathFullyQualified(executable)) return executable;
+        foreach (var directory in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator))
+        {
+            var candidate = Path.Combine(directory, executable);
+            if (Path.IsPathFullyQualified(candidate) && File.Exists(candidate)) return candidate;
+        }
+        throw new InvalidOperationException("No Copilot CLI on absolute PATH; configure EVAL_COPILOT_EXECUTABLE for this runner.");
+    }
+
+    private static ProcessStartInfo BuildStartInfo(string backend, string workspace, string prompt,
+        bool isolateGitContext, string? model, CopilotControls? copilot, string? usagePath)
+    {
+        var info = new ProcessStartInfo(copilot?.Executable ?? GetExecutable(backend))
         {
             WorkingDirectory = workspace,
             UseShellExecute = false,
@@ -91,6 +110,7 @@ internal static class WorkerProcess
             info.ArgumentList.Add("--model");
             info.ArgumentList.Add(model);
         }
+        copilot?.AddArguments(info, usagePath);
         foreach (var argument in arguments)
             info.ArgumentList.Add(argument);
         return info;
@@ -125,4 +145,4 @@ internal static class WorkerProcess
 }
 
 internal sealed record ProcessCapture(
-    int? ExitCode, string? Error, long ElapsedMs, string? TracePath, string? StderrPath);
+    int? ExitCode, string? Error, long ElapsedMs, string? TracePath, string? StderrPath, string? CopilotUsagePath);

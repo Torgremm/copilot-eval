@@ -163,14 +163,48 @@ account does not offer the requested model; do not substitute.
 Eval requests process termination after five minutes per worker. This and
 `--runs 1` bound intended run time and count, not token spend or dollars.
 GitHub documents a [per-session soft limit](https://docs.github.com/en/copilot/how-tos/copilot-cli/use-copilot-cli/set-session-limit)
-for Copilot's `--max-ai-credits` (minimum 30 credits, possible overshoot). That is
-a backend flag, not currently an eval option. Codex's
+for Copilot's `--max-ai-credits` (minimum 30 credits, possible overshoot). See
+the Copilot trial options below. Codex's
 [usage dashboard and `/status`](https://learn.chatgpt.com/docs/pricing) report
 account limits, not an eval spending limit. No hard spend cap is implemented.
 
 Run `python3 -B tests/model-pin.py` after building .NET 11 to verify forwarding,
 default preservation and evidence gating with fake workers. It sends no prompts
 to a remote model.
+
+### Copilot trial controls (optional)
+
+For a single replay with an explicitly selected model, the **replay options**
+are `--backend copilot --model gpt-6-luna --runs 1 --copilot-soft-credits 30 --save-copilot-usage`.
+Before launching any worker, eval checks that the chosen Copilot executable's
+`--help` advertises its required options. The child receives
+`--max-ai-credits 30` and a local `--usage-output-file` path. The requested
+limit applies **to each session**, not the whole series. GitHub's documented
+minimum is 30 credits and the current response can overshoot; the [session
+limit](https://docs.github.com/en/copilot/how-tos/copilot-cli/use-copilot-cli/set-session-limit)
+is not an account spending gate. The supported flags were confirmed in
+Copilot CLI 1.0.121 help without a prompt or auth request.
+
+When requested, the raw JSON usage file is kept with the local report if
+present and valid. Review before sharing. It is useful for diagnosing per-model
+usage, but does not attest a served model, an allowance, account settings, or
+billing. The event-derived `modelEvidence` is separate. Missing or malformed
+requested usage leaves the attempt ungraded and ends the series. With neither
+option, replay behaves as before. Both options are rejected for Codex.
+
+**No-inference runner check:** On Linux, build with .NET 11 and run
+`python3 -B tests/copilot-controls.py` and
+`python3 -B tests/isolated-replay.py /absolute/path/to/clean-dotnet8`.
+The first uses a fake CLI. The second requires actual isolation and fails
+without falling back. A passing fixture certifies only this offline probe on
+that host, not a safe authenticated worker. Windows and WSL2 were not tested.
+For WSL2, confirm the distribution is version 2 with `wsl.exe --list --verbose`
+and run both checks inside the distribution with Linux binaries and a repo
+on the Linux filesystem, not via a Windows executable or mounted Windows
+checkout. Windows sign-in should not be assumed to carry into WSL2. Before a
+real trial, separately verify the intended runner's worker confinement and
+[account-level overage control](https://docs.github.com/en/copilot/concepts/billing-and-usage/individuals/billing)
+with included allowance remaining.
 
 ## Telemetry and the JSON report
 

@@ -13,13 +13,14 @@ internal sealed record CheckOutcome(bool Passed, IReadOnlyList<AssertionResult> 
 internal sealed record ReplayAttempt(
     int Number, int? WorkerExitCode, string? Error, long ElapsedMs, string? WorkerAnswer,
     string Grade, string ScopeOutcome, IReadOnlyList<string> ChangedPaths, CheckOutcome? Acceptance, TelemetryReport Telemetry,
-    RunTimeline Timeline, string? TracePath, string? StderrPath, ModelEvidence ModelEvidence);
+    RunTimeline Timeline, string? TracePath, string? StderrPath, ModelEvidence ModelEvidence,
+    CopilotUsageArtifact? CopilotUsage);
 internal sealed record ReplayReport(
     int SchemaVersion, string CaseId, string Backend, int RequestedRuns,
     string PromptSha256, string Qualification, CheckOutcome? BaseCheck,
     CheckOutcome? ReferenceCheck, IReadOnlyList<ReplayAttempt> Attempts,
     string CaseDescriptorPath, string CoordinatorEvidencePath, DateTimeOffset StartedAtUtc,
-    DateTimeOffset FinishedAtUtc, string? RequestedModel);
+    DateTimeOffset FinishedAtUtc, string? RequestedModel, int? RequestedCopilotSoftCreditLimit);
 
 /// <summary>
 /// Local, sequential replay orchestration. It snapshots only the requested base with
@@ -42,6 +43,13 @@ internal static class ReplayCommand
         {
             Console.Error.WriteLine(error);
             return 64;
+        }
+
+        CopilotControls? copilot = null;
+        if (options.CopilotSoftCredits is not null || options.SaveCopilotUsage)
+        {
+            copilot = new(WorkerProcess.ResolveCopilotForPreflight(), options.CopilotSoftCredits, options.SaveCopilotUsage);
+            await copilot.RequireAdvertisedFlagsAsync(pinnedModel: options.Model is not null);
         }
 
         var started = DateTimeOffset.UtcNow;
@@ -143,12 +151,16 @@ internal static class ReplayCommand
                         ? new CodexTelemetry()
                         : new CopilotTelemetry();
                     var capture = await WorkerProcess.RunAsync(options.Backend, workspace, prompt, telemetry.RecordLine,
-                        isolateGitContext: true, model: options.Model);
+                        isolateGitContext: true, model: options.Model, copilot: copilot);
                     var modelEvidence = ModelEvidence.Create(options.Model, telemetry);
                     var attemptDirectory = Path.Combine(reportRoot, $"run-{number:D2}");
                     Directory.CreateDirectory(attemptDirectory);
                     var tracePath = CopyArtifact(capture.TracePath, attemptDirectory, "events.jsonl");
                     var stderrPath = CopyArtifact(capture.StderrPath, attemptDirectory, "worker.stderr");
+                    var usage = capture.CopilotUsagePath is { } usagePath
+                        ? CopilotUsageArtifact.Collect(usagePath, Path.Combine(attemptDirectory, "copilot-usage.json"))
+                        : null;
+                    var hasRequestedUsage = usage is null or { Status: "captured" };
                     CleanupCapture(capture);
                     var observation = telemetry.Snapshot();
                     var changedPaths = before is null
@@ -162,7 +174,7 @@ internal static class ReplayCommand
                         // Never send an out-of-scope behavior patch for execution.
                         if (grader is null || scopeOutcome == "pass")
                             acceptance = await CheckAsync(workspace);
-                        if (scopeOutcome != "not_configured" && modelEvidence.CanScore)
+                        if (scopeOutcome != "not_configured" && modelEvidence.CanScore && hasRequestedUsage)
                         {
                             var workerSucceeded = capture.Error is null && capture.ExitCode == 0 && !telemetry.TurnFailed;
                             grade = workerSucceeded && acceptance?.Passed == true && scopeOutcome == "pass"
@@ -174,9 +186,9 @@ internal static class ReplayCommand
                     attempts.Add(new ReplayAttempt(
                         number, capture.ExitCode, capture.Error ?? (telemetry.TurnFailed ? "Worker reported a failed turn." : null),
                         capture.ElapsedMs, telemetry.WorkerAnswer, grade, scopeOutcome, changedPaths, acceptance, observation,
-                        timeline, tracePath, stderrPath, modelEvidence));
+                        timeline, tracePath, stderrPath, modelEvidence, usage));
                     // Do not repeat a pinned attempt with missing or contradictory evidence.
-                    if (!modelEvidence.CanScore) break;
+                    if (!modelEvidence.CanScore || !hasRequestedUsage) break;
                 }
                 finally
                 {
@@ -188,7 +200,7 @@ internal static class ReplayCommand
                 1, caseDescriptor.CaseId, options.Backend, options.Runs,
                 caseDescriptor.PromptSha256, qualification, baseline, reference,
                 attempts, Path.Combine(reportRoot, "case.json"),
-                Path.Combine(reportRoot, "coordinator-evidence.json"), started, DateTimeOffset.UtcNow, options.Model);
+                Path.Combine(reportRoot, "coordinator-evidence.json"), started, DateTimeOffset.UtcNow, options.Model, options.CopilotSoftCredits);
             var serialized = JsonSerializer.Serialize(report, Json);
             await File.WriteAllTextAsync(Path.Combine(reportRoot, "report.json"), serialized);
             await File.WriteAllTextAsync(Path.Combine(reportRoot, "coordinator-evidence.json"), serialized);
@@ -205,7 +217,7 @@ internal static class ReplayCommand
     private static bool TryParse(string[] args, out Options options, out string error)
     {
         options = new Options();
-        error = "Usage: eval replay <commit> [--base <sha>] [--repo <path>] [--prompt-file <path>] [--check-file <json>] [--grader-pipes <write-handle> <read-handle>] [--backend codex|copilot] [--model <model-id>] [--runs 1..5] [--report-dir <path>] [--accept-prompt]";
+        error = "Usage: eval replay <commit> [--base <sha>] [--repo <path>] [--prompt-file <path>] [--check-file <json>] [--grader-pipes <write-handle> <read-handle>] [--backend codex|copilot] [--model <model-id>] [--copilot-soft-credits <integer>=30] [--save-copilot-usage] [--runs 1..5] [--report-dir <path>] [--accept-prompt]";
         var usage = error;
         if (args.Length < 2 || args[0] != "replay") return false;
         options.Reference = args[1];
@@ -232,6 +244,17 @@ internal static class ReplayCommand
                     options.Model = Value();
                     if (!ModelEvidence.IsLiteralId(options.Model)) return false;
                     break;
+                case "--copilot-soft-credits":
+                    if (options.CopilotSoftCredits is not null ||
+                        !int.TryParse(Value(), System.Globalization.NumberStyles.None,
+                            System.Globalization.CultureInfo.InvariantCulture, out var credits) || credits < 30)
+                        return false;
+                    options.CopilotSoftCredits = credits;
+                    break;
+                case "--save-copilot-usage":
+                    if (options.SaveCopilotUsage) return false;
+                    options.SaveCopilotUsage = true;
+                    break;
                 case "--runs":
                     if (!int.TryParse(Value(), out var runs) || runs is < 1 or > 5) return false;
                     options.Runs = runs;
@@ -239,6 +262,11 @@ internal static class ReplayCommand
                 case "--accept-prompt": options.AcceptPrompt = true; break;
                 default: return false;
             }
+        }
+        if (options.Backend != "copilot" && (options.CopilotSoftCredits is not null || options.SaveCopilotUsage))
+        {
+            error = "Credit and usage options are only supported by the Copilot backend.";
+            return false;
         }
         return true;
     }
@@ -441,6 +469,8 @@ internal static class ReplayCommand
         public string? ReportDirectory { get; set; }
         public string Backend { get; set; } = "copilot";
         public string? Model { get; set; } = null;
+        public int? CopilotSoftCredits { get; set; }
+        public bool SaveCopilotUsage { get; set; }
         public int Runs { get; set; } = 3;
         public bool AcceptPrompt { get; set; }
     }
