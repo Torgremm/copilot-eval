@@ -104,6 +104,39 @@ without network or access to the trusted verdict channel; keep assertions on
 the trusted side. Do not run candidate builds on the grader host. The protocol
 itself does not supply that isolation. The fixture exercises Linux, not Windows.
 
+### Optional Linux probe for new C# source
+
+After building eval with .NET 11, run
+`python3 -B tests/isolated-replay.py /absolute/path/to/clean-dotnet8`.
+This is an offline deployment example, **not** automatic protection for
+`eval replay`. It requires an unprivileged user on x86-64 Linux with Debian-style
+library paths, Python 3, Git, dash, util-linux (`unshare` and `prlimit`),
+Bubblewrap and permission to create private user, network, PID, IPC, UTS and
+mount namespaces. Tested with util-linux 2.41.5, Bubblewrap 0.12.0 and a
+dedicated .NET 8.0.428 installation with a single .NET 8 reference pack.
+Use a clean, credential-free SDK and system libraries on a dedicated runner.
+If isolation is unavailable the test fails; it never falls back to host execution.
+
+The fixture runs a namespace and resource-limit preflight, then calls the real
+replay CLI with a trusted fake worker. It qualifies a historical toy conversion
+and rejects a third, incorrect C# implementation despite a zero worker exit.
+The grading parent sends only fixed C# sources, a data-only driver, the candidate
+source bytes and bounded input values into each fresh namespace. The child can
+see the input values and driver, but not the expected outputs, verdict pipes,
+host home, repository or model credentials. The parent compares the returned
+observations. The child has a private loopback-only network, a 128 MiB scratch
+mount, read-only source and runtime mounts, and no inherited environment.
+Roslyn compiles the bytes directly; there is no restore, MSBuild project,
+candidate-selected command, or shared build cache.
+
+The helper limits output to 4 KiB, wall time to 40 seconds, CPU to 25 seconds
+and virtual address space to 4 GiB per process. Setup, compilation, timeout and
+runtime errors abort the check; they are not behavioral results. These are
+**not** aggregate cgroup limits or a VM. This tests benign patches, not hostile
+multi-tenant workloads. The real agent still needs separate confinement from
+the trusted parent. This example does not launch or isolate a signed-in worker,
+and the narrow C# probe is not a substitute for a full project build.
+
 ## Telemetry and the JSON report
 
 Follow the data through the entry point, worker process, and backend parser:
