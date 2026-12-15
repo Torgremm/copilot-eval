@@ -8,6 +8,9 @@ internal sealed class CopilotTelemetry : IWorkerTelemetry
 
     private readonly SortedDictionary<string, int> _eventCounts = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ToolCall> _calls = new(StringComparer.Ordinal);
+    private readonly SortedSet<string> _models = new(StringComparer.Ordinal);
+    public string[] ObservedModels => _models.ToArray();
+    public bool MissingModelOnUsage { get; private set; }
     private int _totalRecords;
     private int _malformedLines;
     private int _uncorrelatedToolEvents;
@@ -37,6 +40,12 @@ internal sealed class CopilotTelemetry : IWorkerTelemetry
                 case ToolStarted:
                 case ToolCompleted:
                     RecordToolEvent(type, ReadString(root, "timestamp"), data);
+                    break;
+                case "assistant.usage":
+                    if (ReadString(data, "model") is { } model && ModelEvidence.IsLiteralId(model))
+                        _models.Add(model);
+                    else
+                        MissingModelOnUsage = true;
                     break;
                 case AssistantMessage:
                     if (ReadString(data, "content") is { Length: > 0 } answer)

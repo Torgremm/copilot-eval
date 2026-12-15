@@ -9,7 +9,7 @@ internal static class WorkerProcess
 
     public static async Task<ProcessCapture> RunAsync(
         string backend, string workspace, string prompt, Action<string> onStdoutLine,
-        bool isolateGitContext = false)
+        bool isolateGitContext = false, string? model = null)
     {
         var output = Directory.CreateTempSubdirectory("copilot-eval-");
         var tracePath = Path.Combine(output.FullName, "events.jsonl");
@@ -22,7 +22,7 @@ internal static class WorkerProcess
         string? error = null;
         try
         {
-            process.StartInfo = BuildStartInfo(backend, workspace, prompt, isolateGitContext);
+            process.StartInfo = BuildStartInfo(backend, workspace, prompt, isolateGitContext, model);
             if (!process.Start())
                 throw new InvalidOperationException("Could not start the worker CLI.");
 
@@ -52,7 +52,7 @@ internal static class WorkerProcess
             File.Exists(stderrPath) ? stderrPath : null);
     }
 
-    private static ProcessStartInfo BuildStartInfo(string backend, string workspace, string prompt, bool isolateGitContext)
+    private static ProcessStartInfo BuildStartInfo(string backend, string workspace, string prompt, bool isolateGitContext, string? model)
     {
         // Optional native launcher for installations that only add a shell shim to PATH.
         var executable = Environment.GetEnvironmentVariable($"EVAL_{backend.ToUpperInvariant()}_EXECUTABLE");
@@ -86,6 +86,11 @@ internal static class WorkerProcess
             ? new[] { "-a", "never", "exec", "--json", "--sandbox", "workspace-write",
                 "--skip-git-repo-check", "--", prompt + VerificationInstruction }
             : new[] { "-p", prompt + VerificationInstruction, "--output-format", "json" };
+        if (model is not null)
+        {
+            info.ArgumentList.Add("--model");
+            info.ArgumentList.Add(model);
+        }
         foreach (var argument in arguments)
             info.ArgumentList.Add(argument);
         return info;

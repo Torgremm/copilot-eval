@@ -137,6 +137,41 @@ multi-tenant workloads. The real agent still needs separate confinement from
 the trusted parent. This example does not launch or isolate a signed-in worker,
 and the narrow C# probe is not a substitute for a full project build.
 
+## Pinning the benchmark model
+
+Pass `--model gpt-6-luna` to `eval start` or `eval replay` with either backend.
+This sends one literal `--model` argument to the selected CLI. Eval never retries
+with a default. Leaving it out preserves the backend's existing defaults.
+An explicit pin does not guarantee the server ran that model.
+
+`modelEvidence` distinguishes the requested ID, observed IDs, and evidence status.
+The Copilot adapter reads `assistant.usage.data.model` when the CLI emits it, not
+the model's own prose or the session's selected setting. A match means all
+reported usage IDs matched, not a server attestation that every call was observed.
+The ordinary [Codex exec JSONL schema](https://github.com/openai/codex/blob/main/codex-rs/exec/src/exec_events.rs)
+reports token usage, not the identity of the serving model, so the Codex
+adapter currently reports `not_observed` even for a requested pin. For a pinned
+replay, missing or mismatched evidence makes the attempt `ungraded` and stops
+further attempts. `start` returns nonzero in that case, while still returning a
+report. An acceptance check can pass independently of model evidence.
+
+**No-prompt preflight:** Run `codex login status` and inspect `/model` and `/status`
+in the local signed-in Codex CLI. In Copilot CLI, inspect `/model` and `/limits`
+without entering a task. Neither picker proves runtime identity. Stop if the
+account does not offer the requested model; do not substitute.
+
+Eval requests process termination after five minutes per worker. This and
+`--runs 1` bound intended run time and count, not token spend or dollars.
+GitHub documents a [per-session soft limit](https://docs.github.com/en/copilot/how-tos/copilot-cli/use-copilot-cli/set-session-limit)
+for Copilot's `--max-ai-credits` (minimum 30 credits, possible overshoot). That is
+a backend flag, not currently an eval option. Codex's
+[usage dashboard and `/status`](https://learn.chatgpt.com/docs/pricing) report
+account limits, not an eval spending limit. No hard spend cap is implemented.
+
+Run `python3 -B tests/model-pin.py` after building .NET 11 to verify forwarding,
+default preservation and evidence gating with fake workers. It sends no prompts
+to a remote model.
+
 ## Telemetry and the JSON report
 
 Follow the data through the entry point, worker process, and backend parser:

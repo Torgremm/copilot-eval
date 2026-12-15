@@ -20,9 +20,9 @@ if (args.Length > 0 && args[0] == "replay")
 }
 
 var json = new JsonSerializerOptions(JsonSerializerDefaults.Web) { WriteIndented = true };
-if (!TryParse(args, out var backend, out var directory))
+if (!TryParse(args, out var backend, out var directory, out var model))
 {
-    Console.Error.WriteLine("Usage: eval start [workspace] [--backend copilot|codex]; pass the worker prompt on stdin.");
+    Console.Error.WriteLine("Usage: eval start [workspace] [--backend copilot|codex] [--model <model-id>]; pass the worker prompt on stdin.");
     return 64;
 }
 if (Environment.GetEnvironmentVariable(WorkerProcess.WorkerFlag) == "1")
@@ -38,7 +38,7 @@ if (prompt.Length == 0)
 }
 var workspace = Path.GetFullPath(directory ?? ".");
 IWorkerTelemetry telemetry = backend == "codex" ? new CodexTelemetry() : new CopilotTelemetry();
-var capture = await WorkerProcess.RunAsync(backend, workspace, prompt, telemetry.RecordLine);
+var capture = await WorkerProcess.RunAsync(backend, workspace, prompt, telemetry.RecordLine, model: model);
 var report = new RunReport(
     SchemaVersion: 2,
     Workspace: workspace,
@@ -51,14 +51,15 @@ var report = new RunReport(
     Acceptance: "not_configured",
     Coverage: telemetry.Coverage,
     Telemetry: telemetry.Snapshot(),
-    Backend: backend);
+    Backend: backend,
+    ModelEvidence: ModelEvidence.Create(model, telemetry));
 Console.WriteLine(JsonSerializer.Serialize(report, json));
-return report.Error == null && capture.ExitCode == 0 ? 0 : 1;
+return report.Error == null && capture.ExitCode == 0 && report.ModelEvidence.CanScore ? 0 : 1;
 
-static bool TryParse(string[] args, out string backend, out string? directory)
+static bool TryParse(string[] args, out string backend, out string? directory, out string? model)
 {
     backend = "copilot";
-    directory = null;
+    directory = model = null;
     if (args.Length == 0 || args[0] != "start") return false;
     var selected = false;
     for (var i = 1; i < args.Length; i++)
@@ -68,6 +69,11 @@ static bool TryParse(string[] args, out string backend, out string? directory)
             if (selected || ++i == args.Length || args[i] is not ("copilot" or "codex")) return false;
             backend = args[i];
             selected = true;
+        }
+        else if (args[i] == "--model")
+        {
+            if (model is not null || ++i == args.Length || !ModelEvidence.IsLiteralId(args[i])) return false;
+            model = args[i];
         }
         else if (directory is null && !args[i].StartsWith('-'))
             directory = args[i];
