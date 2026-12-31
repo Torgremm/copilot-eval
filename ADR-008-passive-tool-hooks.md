@@ -21,20 +21,24 @@ to write to a destination outside a worker's sandbox.
 
 1. Keep each backend's native CLI telemetry unchanged and separately reported.
 2. Install per-run passive `PreToolUse` and `PostToolUse` hooks for Codex, and
-   `preToolUse`, successful `postToolUse`, and `postToolUseFailure` hooks for
+   `preToolUse`, `postToolUse`, and `postToolUseFailure` hooks for
    Copilot. Add session start/end receipts to distinguish a loaded-and-finished
    hook lifecycle from an absent or interrupted one.
 3. Hook handlers return no stdout and exit successfully. They do not block,
    approve, deny, rewrite, or inject context for any tool call.
-4. Persist only hook event name, tool name, the documented Codex
-   `tool_use_id` when supplied, and local callback-receipt time. Do not persist
+4. Persist only hook event name, a coarse allowlisted tool category, a
+   one-way hash of the documented Codex `tool_use_id` when supplied, and local
+   callback-receipt time. Do not persist
    arguments, results, paths, prompts, cwd, session IDs, or agent attribution.
 5. Keep the hook capture in a per-run temporary location outside the worker
    checkout. Preserve existing CLI streams as separate sources; do not dedupe
    across sources or infer that an unobserved event did not happen.
-6. Report `confirmed` only when both session lifecycle receipts exist, `partial`
-   when start exists but end does not, and `unconfirmed` otherwise. Report
-   per-event counts and any observed correlation independently. If the sandbox
+6. Report lifecycle observation separately from event coverage. Both lifecycle
+   receipts mean `lifecycleStatus=observed`, not complete coverage. Malformed
+   payloads, uncorrelated events, unmatched starts, and instrumentation errors
+   make `coverageStatus=partial`; otherwise coverage is `observed` only when
+   lifecycle receipts were observed, or `unconfirmed` when they were not.
+   `PostToolUse` is a neutral callback, not a success verdict. If the sandbox
    blocks capture, leave coverage unconfirmed and do not broaden sandbox
    permissions or silently move raw records into the worker checkout.
 7. Treat callback timing as instrumentation, not exact execution duration.
@@ -63,6 +67,12 @@ CLI versions before using hook observations as a scored benchmark input.
   IDs. No cross-source deduplication occurs.
 - Hook input containing a sentinel argument, result, path, or secret does not
   place that sentinel in the normalized hook report or console output.
+- Oversized and malformed input, and an unavailable capture sink, all return
+  success with empty stdout and do not block or rewrite a worker tool call.
+- If Copilot's `.github/hooks` path is missing, temporary directories created
+  for the hook are removed after the worker. Existing symlink/reparse paths are
+  rejected without writing through them. Cleanup failure is surfaced as a
+  generic instrumentation warning and does not mask the worker result.
 - Missing, malformed, or sandbox-blocked hook output remains `unconfirmed` or
   `partial`; it is never reported as zero tool use or successful coverage.
 - A pre-hook emits no permission decision and a post-hook emits no modified

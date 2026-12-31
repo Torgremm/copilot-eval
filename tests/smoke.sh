@@ -23,6 +23,10 @@ for event, payload in [
     hook = hooks[event][0]
     result = subprocess.run([hook['exec'], *hook['args']], input=json.dumps(payload), text=True, capture_output=True)
     assert result.returncode == 0 and result.stdout == ''
+for payload in ['{malformed HOOK_SECRET}', ' ' * (1024 * 1024 + 1)]:
+    hook = hooks['preToolUse'][0]
+    result = subprocess.run([hook['exec'], *hook['args']], input=payload, text=True, capture_output=True)
+    assert result.returncode == 0 and result.stdout == ''
 PY
 cat <<'EVENTS'
 {"type":"tool.execution_start","timestamp":"2026-12-06T12:00:00Z","data":{"toolCallId":"read-1","toolName":"view","arguments":{"path":"example.txt","private":"keep out of report"}}}
@@ -41,7 +45,9 @@ exit "${FAKE_EXIT:-0}"
 FAKE
 chmod +x "$scratch/copilot"
 dotnet build --nologo >&2
-run() { printf 'Inspect the sample.\n' | PATH="$scratch:$PATH" dotnet bin/Debug/net11.0/eval.dll start "$PWD"; }
+repo=$PWD
+mkdir "$scratch/copilot-workspace"
+run() { (cd "$scratch/copilot-workspace"; printf 'Inspect the sample.\n' | PATH="$scratch:$PATH" dotnet "$repo/bin/Debug/net11.0/eval.dll" start "$PWD"); }
 run > "$scratch/pass.json"
 if FAKE_EXIT=7 run > "$scratch/fail.json"; then
   echo 'Expected a failing worker to yield a nonzero exit status' >&2
@@ -68,10 +74,11 @@ assert calls["read-2"]["paths"] == ["a.txt", "b.txt"]
 assert not calls["orphan"]["sawStart"] and calls["orphan"]["sawCompletion"]
 assert "keep out of report" not in json.dumps(good)
 hooks = good["toolHooks"]
-assert hooks["status"] == "confirmed"
+assert hooks["lifecycleStatus"] == "observed" and hooks["coverageStatus"] == "partial"
 assert hooks["sessionStarts"] == hooks["sessionEnds"] == 1
-assert hooks["preToolUseEvents"] == hooks["successfulPostToolUseEvents"] == 1
-assert hooks["failedPostToolUseEvents"] == 1 and hooks["uncorrelatedToolEvents"] == 3
+assert hooks["preToolUseEvents"] == hooks["postToolUseEvents"] == 1
+assert hooks["postToolUseFailureEvents"] == 1 and hooks["uncorrelatedToolEvents"] == 3
+assert hooks["malformedEvents"] == 2
 assert hooks["correlatedCalls"] == []
 assert "HOOK_SECRET" not in json.dumps(hooks)
 assert good["acceptance"] == "not_configured"
@@ -163,7 +170,7 @@ assert turn_bad["workerExitCode"] == 0 and "failed turn" in turn_bad["error"]
 assert exit_bad["workerExitCode"] == 7
 assert missing["workerExitCode"] is None and missing["error"]
 assert missing["telemetry"]["totalRecords"] == 0 and missing["tracePath"] is None
-assert missing["toolHooks"]["status"] == "unconfirmed"
+assert missing["toolHooks"]["lifecycleStatus"] == "unconfirmed"
 assert good["workerAnswer"] == "Codex checked the sample."
 assert good["acceptance"] == "not_configured"
 telemetry = good["telemetry"]
@@ -180,12 +187,12 @@ assert calls["failed"]["success"] is False
 assert calls["mcp"]["toolName"] == "lookup" and calls["mcp"]["paths"] == []
 assert calls["search"]["success"] is None
 hooks = good["toolHooks"]
-assert hooks["status"] == "confirmed"
+assert hooks["lifecycleStatus"] == "observed" and hooks["coverageStatus"] == "observed"
 assert hooks["sessionStarts"] == hooks["sessionEnds"] == 1
-assert hooks["preToolUseEvents"] == hooks["successfulPostToolUseEvents"] == 1
-assert hooks["failedPostToolUseEvents"] == 0 and hooks["uncorrelatedToolEvents"] == 0
-assert hooks["correlatedCalls"] == [{"toolUseId":"codex-hook-call","toolName":"Bash",
-    "preToolUseEvents":1,"successfulPostToolUseEvents":1,"failedPostToolUseEvents":0}]
+assert hooks["preToolUseEvents"] == hooks["postToolUseEvents"] == 1
+assert hooks["postToolUseFailureEvents"] == 0 and hooks["uncorrelatedToolEvents"] == 0
+assert hooks["correlatedCalls"][0]["toolName"] == "command"
+assert hooks["correlatedCalls"][0]["preToolUseEvents"] == hooks["correlatedCalls"][0]["postToolUseEvents"] == 1
 assert "HOOK_SECRET" not in json.dumps(hooks)
 for result in (good, turn_bad, exit_bad):
     trace = pathlib.Path(result["tracePath"])
@@ -205,3 +212,8 @@ if dotnet bin/Debug/net11.0/eval.dll start --backend unknown > "$scratch/invalid
 fi
 [[ ! -s "$scratch/invalid.json" ]]
 grep -q 'Usage: eval start' "$scratch/invalid.stderr"
+printf 'unchanged' > "$scratch/not-a-directory"
+printf '%s\n' '{"toolName":"Bash"}' | dotnet bin/Debug/net11.0/eval.dll telemetry-hook copilot preToolUse "$scratch/not-a-directory" > "$scratch/hook-fs.stdout"
+[[ ! -s "$scratch/hook-fs.stdout" ]]
+[[ $(cat "$scratch/not-a-directory") == unchanged ]]
+[[ ! -e "$scratch/copilot-workspace/.github" ]]

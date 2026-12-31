@@ -19,7 +19,8 @@ internal static class WorkerProcess
         var usagePath = copilot?.SaveUsage == true ? Path.Combine(output.FullName, "copilot-usage.json") : null;
         var hookDirectory = Path.Combine(output.FullName, "tool-hooks");
         Directory.CreateDirectory(hookDirectory);
-        string? copilotHookFile = null;
+        CopilotHookInstallation? copilotHooks = null;
+        string? hookWarning = null;
         using var process = new Process();
 
         var timer = Stopwatch.StartNew();
@@ -29,7 +30,14 @@ internal static class WorkerProcess
         try
         {
             if (backend == "copilot")
-                copilotHookFile = InstallCopilotHooks(workspace, hookDirectory);
+            {
+                try { copilotHooks = InstallCopilotHooks(workspace, hookDirectory); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
+                {
+                    // Hook setup is optional telemetry. Never fail or broaden the worker run for it.
+                    hookWarning = "Copilot hook instrumentation could not be installed safely.";
+                }
+            }
             process.StartInfo = BuildStartInfo(backend, workspace, prompt, isolateGitContext, model,
                 copilot, usagePath, hookDirectory);
             if (!process.Start())
@@ -57,14 +65,16 @@ internal static class WorkerProcess
         }
         finally
         {
-            if (copilotHookFile is not null && File.Exists(copilotHookFile))
-                File.Delete(copilotHookFile);
+            if (copilotHooks is not null && !TryCleanupCopilotHooks(copilotHooks))
+            {
+                hookWarning = "Copilot hook instrumentation cleanup failed; inspect the workspace before reuse.";
+            }
         }
 
         return new ProcessCapture(exitCode, error, timer.ElapsedMilliseconds,
             File.Exists(tracePath) ? tracePath : null,
             File.Exists(stderrPath) ? stderrPath : null, usagePath, output.FullName,
-            ToolHookCapture.Read(hookDirectory));
+            ToolHookCapture.Read(hookDirectory, hookWarning));
     }
 
     private static string GetExecutable(string backend)
@@ -132,25 +142,103 @@ internal static class WorkerProcess
         return info;
     }
 
-    private static string InstallCopilotHooks(string workspace, string captureDirectory)
+    private sealed record CopilotHookInstallation(string FilePath, string GithubDirectory,
+        string HooksDirectory, bool CreatedGithubDirectory, bool CreatedHooksDirectory);
+
+    private static CopilotHookInstallation InstallCopilotHooks(string workspace, string captureDirectory)
     {
-        var hooksDirectory = Path.Combine(workspace, ".github", "hooks");
-        Directory.CreateDirectory(hooksDirectory);
-        var target = Path.Combine(hooksDirectory, "copilot-eval-tool-observation-" + Guid.NewGuid().ToString("N") + ".json");
-        var hooks = new Dictionary<string, object[]>();
-        foreach (var eventName in new[] { "sessionStart", "sessionEnd", "preToolUse", "postToolUse", "postToolUseFailure" })
+        var root = Path.GetFullPath(workspace);
+        if (!Directory.Exists(root) || IsReparsePoint(root))
+            throw new InvalidOperationException("Worker workspace is not a safe directory.");
+        var githubDirectory = Path.Combine(root, ".github");
+        var hooksDirectory = Path.Combine(githubDirectory, "hooks");
+        EnsureSafeDirectoryOrMissing(githubDirectory);
+        EnsureSafeDirectoryOrMissing(hooksDirectory);
+        var createdGithub = false;
+        var createdHooks = false;
+        if (!Directory.Exists(githubDirectory))
         {
-            var invocation = SelfArguments("copilot", eventName, captureDirectory);
-            hooks[eventName] = [new
-            {
-                type = "command",
-                exec = invocation.Executable,
-                args = invocation.Arguments,
-                timeoutSec = 2
-            }];
+            Directory.CreateDirectory(githubDirectory);
+            createdGithub = true;
         }
-        File.WriteAllText(target, JsonSerializer.Serialize(new { version = 1, hooks }));
-        return target;
+        EnsureSafeDirectory(githubDirectory);
+        if (!Directory.Exists(hooksDirectory))
+        {
+            Directory.CreateDirectory(hooksDirectory);
+            createdHooks = true;
+        }
+        try
+        {
+            EnsureSafeDirectory(hooksDirectory);
+            var target = Path.Combine(hooksDirectory, "copilot-eval-tool-observation-" + Guid.NewGuid().ToString("N") + ".json");
+            var fullTarget = Path.GetFullPath(target);
+            if (!fullTarget.StartsWith(hooksDirectory + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+                throw new InvalidOperationException("Hook config escaped the worker workspace.");
+            var hooks = new Dictionary<string, object[]>();
+            foreach (var eventName in new[] { "sessionStart", "sessionEnd", "preToolUse", "postToolUse", "postToolUseFailure" })
+            {
+                var invocation = SelfArguments("copilot", eventName, captureDirectory);
+                hooks[eventName] = [new
+                {
+                    type = "command",
+                    exec = invocation.Executable,
+                    args = invocation.Arguments,
+                    timeoutSec = 2
+                }];
+            }
+            using var file = new FileStream(fullTarget, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            using var writer = new StreamWriter(file);
+            writer.Write(JsonSerializer.Serialize(new { version = 1, hooks }));
+            return new CopilotHookInstallation(fullTarget, githubDirectory, hooksDirectory, createdGithub, createdHooks);
+        }
+        catch
+        {
+            TryRemoveCreatedDirectory(hooksDirectory, createdHooks);
+            TryRemoveCreatedDirectory(githubDirectory, createdGithub);
+            throw;
+        }
+    }
+
+    private static bool TryCleanupCopilotHooks(CopilotHookInstallation install)
+    {
+        try
+        {
+            EnsureSafeDirectory(install.HooksDirectory);
+            if (File.Exists(install.FilePath)) File.Delete(install.FilePath);
+            if (File.Exists(install.FilePath)) return false;
+            if (!TryRemoveCreatedDirectory(install.HooksDirectory, install.CreatedHooksDirectory)) return false;
+            if (!TryRemoveCreatedDirectory(install.GithubDirectory, install.CreatedGithubDirectory)) return false;
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            return false;
+        }
+    }
+
+    private static void EnsureSafeDirectoryOrMissing(string path)
+    {
+        if (File.Exists(path)) throw new InvalidOperationException("Hook config path is not a directory.");
+        if (Directory.Exists(path)) EnsureSafeDirectory(path);
+    }
+
+    private static void EnsureSafeDirectory(string path)
+    {
+        if (!Directory.Exists(path) || IsReparsePoint(path))
+            throw new InvalidOperationException("Hook config directory is missing or redirected.");
+    }
+
+    private static bool IsReparsePoint(string path) =>
+        (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
+
+    private static bool TryRemoveCreatedDirectory(string path, bool created)
+    {
+        if (!created) return true;
+        if (!Directory.Exists(path)) return true;
+        if (IsReparsePoint(path)) return false;
+        if (Directory.EnumerateFileSystemEntries(path).Any()) return false;
+        Directory.Delete(path);
+        return !Directory.Exists(path);
     }
 
     private static void AddCodexHookOverrides(ProcessStartInfo info, string captureDirectory)
