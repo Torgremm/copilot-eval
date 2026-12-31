@@ -9,4 +9,5 @@ internal sealed record ToolCall(
 internal sealed record RunReport(
     int SchemaVersion, string Workspace, int? WorkerExitCode, string? Error, long ElapsedMs,
     string? WorkerAnswer, string? TracePath, string? StderrPath, string Acceptance,
-    string Coverage, TelemetryReport Telemetry, string Backend, ModelEvidence ModelEvidence);
+    string Coverage, TelemetryReport Telemetry, ToolHookReport ToolHooks,
+    string Backend, ModelEvidence ModelEvidence);

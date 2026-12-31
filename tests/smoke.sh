@@ -8,6 +8,26 @@ cat > "$scratch/copilot" <<'FAKE'
 set -eu
 [[ $# == 4 && $1 == -p && $2 == 'Inspect the sample.'* && $3 == --output-format && $4 == json ]]
 [[ ${COPILOT_EVAL_WORKER:-} == 1 ]]
+python3 - <<'PY'
+import json, pathlib, subprocess
+files = list(pathlib.Path('.github/hooks').glob('copilot-eval-tool-observation-*.json'))
+assert len(files) == 1
+hooks = json.loads(files[0].read_text())['hooks']
+for event, payload in [
+    ('sessionStart', {'sessionId':'ignored'}),
+    ('preToolUse', {'toolName':'view','toolInput':{'path':'do-not-save','secret':'HOOK_SECRET'}}),
+    ('postToolUse', {'toolName':'view','toolResult':{'textResultForLlm':'HOOK_SECRET'}}),
+    ('postToolUseFailure', {'toolName':'bash','error':'HOOK_SECRET'}),
+    ('sessionEnd', {'sessionId':'ignored'}),
+]:
+    hook = hooks[event][0]
+    result = subprocess.run([hook['exec'], *hook['args']], input=json.dumps(payload), text=True, capture_output=True)
+    assert result.returncode == 0 and result.stdout == ''
+for payload in ['{malformed HOOK_SECRET}', ' ' * (1024 * 1024 + 1)]:
+    hook = hooks['preToolUse'][0]
+    result = subprocess.run([hook['exec'], *hook['args']], input=payload, text=True, capture_output=True)
+    assert result.returncode == 0 and result.stdout == ''
+PY
 cat <<'EVENTS'
 {"type":"tool.execution_start","timestamp":"2026-12-06T12:00:00Z","data":{"toolCallId":"read-1","toolName":"view","arguments":{"path":"example.txt","private":"keep out of report"}}}
 {"type":"tool.execution_start","data":{"toolCallId":"shell-1","toolName":"bash","arguments":{"command":"keep out of report"}}}
@@ -25,18 +45,20 @@ exit "${FAKE_EXIT:-0}"
 FAKE
 chmod +x "$scratch/copilot"
 dotnet build --nologo >&2
-run() { printf 'Inspect the sample.\n' | PATH="$scratch:$PATH" dotnet bin/Debug/net11.0/eval.dll start "$PWD"; }
+repo=$PWD
+mkdir "$scratch/copilot-workspace"
+run() { (cd "$scratch/copilot-workspace"; printf 'Inspect the sample.\n' | PATH="$scratch:$PATH" dotnet "$repo/bin/Debug/net11.0/eval.dll" start "$PWD"); }
 run > "$scratch/pass.json"
 if FAKE_EXIT=7 run > "$scratch/fail.json"; then
   echo 'Expected a failing worker to yield a nonzero exit status' >&2
   exit 1
 fi
 python3 - "$scratch/pass.json" "$scratch/fail.json" <<'PY'
-import json, pathlib, sys
+import json, pathlib, shutil, sys
 good, bad = (json.loads(pathlib.Path(p).read_text()) for p in sys.argv[1:])
 assert good["workerExitCode"] == 0 and bad["workerExitCode"] == 7
 assert good["workerAnswer"] == "Checked the sample."
-assert good["schemaVersion"] == 2
+assert good["schemaVersion"] == 3
 telemetry = good["telemetry"]
 assert telemetry["totalRecords"] == 9 and telemetry["malformedLines"] == 1
 assert telemetry["eventCounts"]["tool.execution_start"] == 3
@@ -51,6 +73,14 @@ assert not calls["read-2"]["sawCompletion"] and calls["read-2"]["success"] is No
 assert calls["read-2"]["paths"] == ["a.txt", "b.txt"]
 assert not calls["orphan"]["sawStart"] and calls["orphan"]["sawCompletion"]
 assert "keep out of report" not in json.dumps(good)
+hooks = good["toolHooks"]
+assert hooks["lifecycleStatus"] == "observed" and hooks["coverageStatus"] == "partial"
+assert hooks["sessionStarts"] == hooks["sessionEnds"] == 1
+assert hooks["preToolUseEvents"] == hooks["postToolUseEvents"] == 1
+assert hooks["postToolUseFailureEvents"] == 1 and hooks["uncorrelatedToolEvents"] == 3
+assert hooks["malformedEvents"] == 2
+assert hooks["correlatedCalls"] == []
+assert "HOOK_SECRET" not in json.dumps(hooks)
 assert good["acceptance"] == "not_configured"
 for result in (good, bad):
     trace = pathlib.Path(result["tracePath"])
@@ -59,16 +89,33 @@ for result in (good, bad):
     assert stderr.read_text() == "worker diagnostic\n"
     trace.unlink()
     stderr.unlink()
-    trace.parent.rmdir()
+    shutil.rmtree(trace.parent)
 PY
 
 cat > "$scratch/codex" <<'FAKE'
 #!/usr/bin/env bash
 set -eu
-[[ $# == 9 && $1 == -a && $2 == never && $3 == exec && $4 == --json ]]
-[[ $5 == --sandbox && $6 == workspace-write && $7 == --skip-git-repo-check && $8 == -- ]] || exit 2
+python3 - "$@" <<'PY'
+import json, subprocess, sys, tomllib
+args = sys.argv[1:]
+configs = []
+while len(args) >= 2 and args[0] == '-c':
+    configs.append(args[1]); args = args[2:]
+assert configs[0] == 'features.hooks=true'
+assert len(configs) == 5
+assert args[:8] == ['-a','never','exec','--json','--sandbox','workspace-write','--skip-git-repo-check','--']
+assert len(args) == 9 and args[8].startswith('--Inspect the sample "$not-expanded" ;')
+for config in configs[1:]:
+    parsed = tomllib.loads(config)
+    event = next(k for k in ('SessionStart','SessionEnd','PreToolUse','PostToolUse') if k in parsed['hooks'])
+    handler = parsed['hooks'][event][0]['hooks'][0]
+    command = handler['command']
+    payload = {'hook_event_name':event,'tool_name':'Bash','tool_use_id':'codex-hook-call',
+               'tool_input':{'command':'HOOK_SECRET'},'tool_output':'HOOK_SECRET'}
+    proc = subprocess.run(['bash','-lc',command],input=json.dumps(payload),text=True,capture_output=True)
+    assert proc.returncode == 0 and proc.stdout == ''
+PY
 [[ $PWD == "$EXPECTED_WORKSPACE" && ${COPILOT_EVAL_WORKER:-} == 1 ]]
-[[ $9 == '--Inspect the sample "$not-expanded" ;'* ]]
 cat <<'EVENTS'
 {"type":"thread.started","thread_id":"t"}
 {"type":"turn.started"}
@@ -114,15 +161,16 @@ if EVAL_CODEX_EXECUTABLE="$scratch/missing" run_codex > "$scratch/codex-missing.
   exit 1
 fi
 python3 - "$scratch/pass.json" "$scratch"/codex-{pass,turn-fail,exit-fail,missing}.json <<'PY'
-import json, pathlib, sys
+import json, pathlib, shutil, sys
 copilot, good, turn_bad, exit_bad, missing = (json.loads(pathlib.Path(p).read_text()) for p in sys.argv[1:])
 assert copilot["backend"] == "copilot"
-assert all(r["backend"] == "codex" and r["schemaVersion"] == 2 for r in (good, turn_bad, exit_bad, missing))
+assert all(r["backend"] == "codex" and r["schemaVersion"] == 3 for r in (good, turn_bad, exit_bad, missing))
 assert good["workerExitCode"] == 0 and good["error"] is None
 assert turn_bad["workerExitCode"] == 0 and "failed turn" in turn_bad["error"]
 assert exit_bad["workerExitCode"] == 7
 assert missing["workerExitCode"] is None and missing["error"]
 assert missing["telemetry"]["totalRecords"] == 0 and missing["tracePath"] is None
+assert missing["toolHooks"]["lifecycleStatus"] == "unconfirmed"
 assert good["workerAnswer"] == "Codex checked the sample."
 assert good["acceptance"] == "not_configured"
 telemetry = good["telemetry"]
@@ -138,6 +186,14 @@ assert calls["change"]["paths"] == ["example.txt"] and not calls["change"]["sawS
 assert calls["failed"]["success"] is False
 assert calls["mcp"]["toolName"] == "lookup" and calls["mcp"]["paths"] == []
 assert calls["search"]["success"] is None
+hooks = good["toolHooks"]
+assert hooks["lifecycleStatus"] == "observed" and hooks["coverageStatus"] == "observed"
+assert hooks["sessionStarts"] == hooks["sessionEnds"] == 1
+assert hooks["preToolUseEvents"] == hooks["postToolUseEvents"] == 1
+assert hooks["postToolUseFailureEvents"] == 0 and hooks["uncorrelatedToolEvents"] == 0
+assert hooks["correlatedCalls"][0]["toolName"] == "command"
+assert hooks["correlatedCalls"][0]["preToolUseEvents"] == hooks["correlatedCalls"][0]["postToolUseEvents"] == 1
+assert "HOOK_SECRET" not in json.dumps(hooks)
 for result in (good, turn_bad, exit_bad):
     trace = pathlib.Path(result["tracePath"])
     stderr = pathlib.Path(result["stderrPath"])
@@ -147,7 +203,7 @@ for result in (good, turn_bad, exit_bad):
     assert stderr.read_text() == "codex diagnostic\n"
     trace.unlink()
     stderr.unlink()
-    trace.parent.rmdir()
+    shutil.rmtree(trace.parent)
 PY
 
 if dotnet bin/Debug/net11.0/eval.dll start --backend unknown > "$scratch/invalid.json" 2> "$scratch/invalid.stderr"; then
@@ -156,3 +212,8 @@ if dotnet bin/Debug/net11.0/eval.dll start --backend unknown > "$scratch/invalid
 fi
 [[ ! -s "$scratch/invalid.json" ]]
 grep -q 'Usage: eval start' "$scratch/invalid.stderr"
+printf 'unchanged' > "$scratch/not-a-directory"
+printf '%s\n' '{"toolName":"Bash"}' | dotnet bin/Debug/net11.0/eval.dll telemetry-hook copilot preToolUse "$scratch/not-a-directory" > "$scratch/hook-fs.stdout"
+[[ ! -s "$scratch/hook-fs.stdout" ]]
+[[ $(cat "$scratch/not-a-directory") == unchanged ]]
+[[ ! -e "$scratch/copilot-workspace/.github" ]]

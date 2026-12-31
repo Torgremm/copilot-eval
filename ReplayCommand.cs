@@ -14,6 +14,7 @@ internal sealed record ReplayAttempt(
     int Number, int? WorkerExitCode, string? Error, long ElapsedMs, string? WorkerAnswer,
     string Grade, string ScopeOutcome, IReadOnlyList<string> ChangedPaths, CheckOutcome? Acceptance, TelemetryReport Telemetry,
     RunTimeline Timeline, string? TracePath, string? StderrPath, ModelEvidence ModelEvidence,
+    ToolHookReport ToolHooks,
     CopilotUsageArtifact? CopilotUsage);
 internal sealed record ReplayReport(
     int SchemaVersion, string CaseId, string Backend, int RequestedRuns,
@@ -186,7 +187,7 @@ internal static class ReplayCommand
                     attempts.Add(new ReplayAttempt(
                         number, capture.ExitCode, capture.Error ?? (telemetry.TurnFailed ? "Worker reported a failed turn." : null),
                         capture.ElapsedMs, telemetry.WorkerAnswer, grade, scopeOutcome, changedPaths, acceptance, observation,
-                        timeline, tracePath, stderrPath, modelEvidence, usage));
+                        timeline, tracePath, stderrPath, modelEvidence, capture.ToolHooks, usage));
                     // Do not repeat a pinned attempt with missing or contradictory evidence.
                     if (!modelEvidence.CanScore || !hasRequestedUsage) break;
                 }
@@ -197,7 +198,7 @@ internal static class ReplayCommand
             }
 
             var report = new ReplayReport(
-                1, caseDescriptor.CaseId, options.Backend, options.Runs,
+                2, caseDescriptor.CaseId, options.Backend, options.Runs,
                 caseDescriptor.PromptSha256, qualification, baseline, reference,
                 attempts, Path.Combine(reportRoot, "case.json"),
                 Path.Combine(reportRoot, "coordinator-evidence.json"), started, DateTimeOffset.UtcNow, options.Model, options.CopilotSoftCredits);
@@ -410,9 +411,8 @@ internal static class ReplayCommand
 
     private static void CleanupCapture(ProcessCapture capture)
     {
-        var directory = capture.TracePath is not null ? Path.GetDirectoryName(capture.TracePath)
-            : capture.StderrPath is not null ? Path.GetDirectoryName(capture.StderrPath) : null;
-        if (directory is not null && Directory.Exists(directory)) Directory.Delete(directory, recursive: true);
+        if (Directory.Exists(capture.CaptureDirectory))
+            Directory.Delete(capture.CaptureDirectory, recursive: true);
     }
 
     private static string? CopyArtifact(string? source, string destination, string name)
