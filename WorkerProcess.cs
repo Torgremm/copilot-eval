@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Reflection;
+using System.Text.Json;
 
 internal static class WorkerProcess
 {
@@ -15,6 +17,9 @@ internal static class WorkerProcess
         var tracePath = Path.Combine(output.FullName, "events.jsonl");
         var stderrPath = Path.Combine(output.FullName, "worker.stderr");
         var usagePath = copilot?.SaveUsage == true ? Path.Combine(output.FullName, "copilot-usage.json") : null;
+        var hookDirectory = Path.Combine(output.FullName, "tool-hooks");
+        Directory.CreateDirectory(hookDirectory);
+        string? copilotHookFile = null;
         using var process = new Process();
 
         var timer = Stopwatch.StartNew();
@@ -23,7 +28,10 @@ internal static class WorkerProcess
         string? error = null;
         try
         {
-            process.StartInfo = BuildStartInfo(backend, workspace, prompt, isolateGitContext, model, copilot, usagePath);
+            if (backend == "copilot")
+                copilotHookFile = InstallCopilotHooks(workspace, hookDirectory);
+            process.StartInfo = BuildStartInfo(backend, workspace, prompt, isolateGitContext, model,
+                copilot, usagePath, hookDirectory);
             if (!process.Start())
                 throw new InvalidOperationException("Could not start the worker CLI.");
 
@@ -47,10 +55,16 @@ internal static class WorkerProcess
         {
             error = ex.Message;
         }
+        finally
+        {
+            if (copilotHookFile is not null && File.Exists(copilotHookFile))
+                File.Delete(copilotHookFile);
+        }
 
         return new ProcessCapture(exitCode, error, timer.ElapsedMilliseconds,
             File.Exists(tracePath) ? tracePath : null,
-            File.Exists(stderrPath) ? stderrPath : null, usagePath);
+            File.Exists(stderrPath) ? stderrPath : null, usagePath, output.FullName,
+            ToolHookCapture.Read(hookDirectory));
     }
 
     private static string GetExecutable(string backend)
@@ -78,7 +92,8 @@ internal static class WorkerProcess
     }
 
     private static ProcessStartInfo BuildStartInfo(string backend, string workspace, string prompt,
-        bool isolateGitContext, string? model, CopilotControls? copilot, string? usagePath)
+        bool isolateGitContext, string? model, CopilotControls? copilot, string? usagePath,
+        string hookDirectory)
     {
         var info = new ProcessStartInfo(copilot?.Executable ?? GetExecutable(backend))
         {
@@ -101,6 +116,7 @@ internal static class WorkerProcess
             })
                 info.Environment.Remove(key);
         }
+        if (backend == "codex") AddCodexHookOverrides(info, hookDirectory);
         var arguments = backend == "codex"
             ? new[] { "-a", "never", "exec", "--json", "--sandbox", "workspace-write",
                 "--skip-git-repo-check", "--", prompt + VerificationInstruction }
@@ -115,6 +131,72 @@ internal static class WorkerProcess
             info.ArgumentList.Add(argument);
         return info;
     }
+
+    private static string InstallCopilotHooks(string workspace, string captureDirectory)
+    {
+        var hooksDirectory = Path.Combine(workspace, ".github", "hooks");
+        Directory.CreateDirectory(hooksDirectory);
+        var target = Path.Combine(hooksDirectory, "copilot-eval-tool-observation-" + Guid.NewGuid().ToString("N") + ".json");
+        var hooks = new Dictionary<string, object[]>();
+        foreach (var eventName in new[] { "sessionStart", "sessionEnd", "preToolUse", "postToolUse", "postToolUseFailure" })
+        {
+            var invocation = SelfArguments("copilot", eventName, captureDirectory);
+            hooks[eventName] = [new
+            {
+                type = "command",
+                exec = invocation.Executable,
+                args = invocation.Arguments,
+                timeoutSec = 2
+            }];
+        }
+        File.WriteAllText(target, JsonSerializer.Serialize(new { version = 1, hooks }));
+        return target;
+    }
+
+    private static void AddCodexHookOverrides(ProcessStartInfo info, string captureDirectory)
+    {
+        info.ArgumentList.Add("-c");
+        info.ArgumentList.Add("features.hooks=true");
+        foreach (var eventName in new[] { "SessionStart", "SessionEnd", "PreToolUse", "PostToolUse" })
+        {
+            var invocation = SelfArguments("codex", eventName, captureDirectory);
+            var command = ShellCommand(invocation.Executable, invocation.Arguments);
+            var commandWindows = WindowsShellCommand(invocation.Executable, invocation.Arguments);
+            var toml = "hooks." + eventName + "=[{hooks=[{type=\"command\",command=\"" +
+                EscapeToml(command) + "\",commandWindows=\"" + EscapeToml(commandWindows) + "\",timeout=2}]}]";
+            info.ArgumentList.Add("-c");
+            info.ArgumentList.Add(toml);
+        }
+    }
+
+    private static (string Executable, string[] Arguments) SelfArguments(
+        string backend, string eventName, string captureDirectory)
+    {
+        var executable = Environment.ProcessPath ?? throw new InvalidOperationException("Cannot resolve evaluator executable for tool hooks.");
+        var arguments = new List<string>();
+        if (Path.GetFileNameWithoutExtension(executable).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
+            arguments.Add(Assembly.GetExecutingAssembly().Location);
+        arguments.Add("telemetry-hook");
+        arguments.Add(backend);
+        arguments.Add(eventName);
+        arguments.Add(captureDirectory);
+        return (executable, arguments.ToArray());
+    }
+
+    private static string ShellCommand(string executable, IReadOnlyList<string> arguments)
+    {
+        static string Quote(string value) => "'" + value.Replace("'", "'\\''", StringComparison.Ordinal) + "'";
+        return string.Join(" ", new[] { executable }.Concat(arguments).Select(Quote));
+    }
+
+    private static string WindowsShellCommand(string executable, IReadOnlyList<string> arguments)
+    {
+        static string Quote(string value) => "'" + value.Replace("'", "''", StringComparison.Ordinal) + "'";
+        return "& " + string.Join(" ", new[] { executable }.Concat(arguments).Select(Quote));
+    }
+
+    private static string EscapeToml(string value) => value.Replace("\\", "\\\\", StringComparison.Ordinal)
+        .Replace("\"", "\\\"", StringComparison.Ordinal).Replace("\n", "\\n", StringComparison.Ordinal);
 
     private static async Task CaptureStdoutAsync(
         StreamReader stdout, string tracePath, Action<string> onStdoutLine)
@@ -145,4 +227,5 @@ internal static class WorkerProcess
 }
 
 internal sealed record ProcessCapture(
-    int? ExitCode, string? Error, long ElapsedMs, string? TracePath, string? StderrPath, string? CopilotUsagePath);
+    int? ExitCode, string? Error, long ElapsedMs, string? TracePath, string? StderrPath,
+    string? CopilotUsagePath, string CaptureDirectory, ToolHookReport ToolHooks);

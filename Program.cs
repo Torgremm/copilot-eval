@@ -1,5 +1,8 @@
 using System.Text.Json;
 
+if (args.Length > 0 && args[0] == "telemetry-hook")
+    return ToolHookCapture.Run(args);
+
 if (args.Length > 0 && args[0] == "replay")
 {
     if (Environment.GetEnvironmentVariable(WorkerProcess.WorkerFlag) == "1")
@@ -40,7 +43,7 @@ var workspace = Path.GetFullPath(directory ?? ".");
 IWorkerTelemetry telemetry = backend == "codex" ? new CodexTelemetry() : new CopilotTelemetry();
 var capture = await WorkerProcess.RunAsync(backend, workspace, prompt, telemetry.RecordLine, model: model);
 var report = new RunReport(
-    SchemaVersion: 2,
+    SchemaVersion: 3,
     Workspace: workspace,
     WorkerExitCode: capture.ExitCode,
     Error: capture.Error ?? (telemetry.TurnFailed ? "The worker reported a failed turn; see the local trace." : null),
@@ -51,6 +54,7 @@ var report = new RunReport(
     Acceptance: "not_configured",
     Coverage: telemetry.Coverage,
     Telemetry: telemetry.Snapshot(),
+    ToolHooks: capture.ToolHooks,
     Backend: backend,
     ModelEvidence: ModelEvidence.Create(model, telemetry));
 Console.WriteLine(JsonSerializer.Serialize(report, json));

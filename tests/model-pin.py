@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import shutil
 import tempfile
 
 DLL = Path(__file__).resolve().parents[1] / "bin/Debug/net11.0/eval.dll"
@@ -15,6 +16,12 @@ backend = os.environ["FIXTURE_BACKEND"]
 mode = os.environ["FIXTURE_MODE"]
 prompt = "Correct the sample.\n\n"
 argv = sys.argv[1:]
+if backend == "codex":
+    config = []
+    while len(argv) >= 2 and argv[0] == "-c":
+        config.append(argv[1]); argv = argv[2:]
+    assert config[0] == "features.hooks=true" and len(config) == 5
+    assert all('type="command"' in item and 'commandWindows=' in item for item in config[1:])
 if mode != "default":
     assert argv[:2] == ["--model", model]
     argv = argv[2:]
@@ -100,7 +107,7 @@ def test(root):
         assert log.read_text() == "launch\n" # No backend retries with a default.
         for name in ("tracePath", "stderrPath"):
             Path(report[name]).unlink()
-        Path(report["tracePath"]).parent.rmdir()
+        shutil.rmtree(Path(report["tracePath"]).parent)
 
         target = root / f"{backend}-{mode}"
         proc = call(["replay", git("rev-parse", "HEAD"), "--repo", repo, "--report-dir", target,
