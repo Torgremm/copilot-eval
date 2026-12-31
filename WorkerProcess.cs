@@ -32,7 +32,7 @@ internal static class WorkerProcess
             if (backend == "copilot")
             {
                 try { copilotHooks = InstallCopilotHooks(workspace, hookDirectory); }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
+                catch (Exception)
                 {
                     // Hook setup is optional telemetry. Never fail or broaden the worker run for it.
                     hookWarning = "Copilot hook instrumentation could not be installed safely.";
@@ -210,7 +210,7 @@ internal static class WorkerProcess
             if (!TryRemoveCreatedDirectory(install.GithubDirectory, install.CreatedGithubDirectory)) return false;
             return true;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
+        catch (Exception)
         {
             return false;
         }
