@@ -156,19 +156,19 @@ internal static class WorkerProcess
         EnsureSafeDirectoryOrMissing(hooksDirectory);
         var createdGithub = false;
         var createdHooks = false;
-        if (!Directory.Exists(githubDirectory))
-        {
-            Directory.CreateDirectory(githubDirectory);
-            createdGithub = true;
-        }
-        EnsureSafeDirectory(githubDirectory);
-        if (!Directory.Exists(hooksDirectory))
-        {
-            Directory.CreateDirectory(hooksDirectory);
-            createdHooks = true;
-        }
         try
         {
+            if (!Directory.Exists(githubDirectory))
+            {
+                Directory.CreateDirectory(githubDirectory);
+                createdGithub = true;
+            }
+            EnsureSafeDirectory(githubDirectory);
+            if (!Directory.Exists(hooksDirectory))
+            {
+                Directory.CreateDirectory(hooksDirectory);
+                createdHooks = true;
+            }
             EnsureSafeDirectory(hooksDirectory);
             var target = Path.Combine(hooksDirectory, "copilot-eval-tool-observation-" + Guid.NewGuid().ToString("N") + ".json");
             var fullTarget = Path.GetFullPath(target);
